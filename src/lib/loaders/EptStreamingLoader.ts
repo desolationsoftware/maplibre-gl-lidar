@@ -187,6 +187,12 @@ export class EptStreamingLoader {
   private _baseUrl: string;
   private _options: Required<StreamingLoaderOptions>;
   private _metadata: EptMetadata | null = null;
+  private readonly _abort = new AbortController();
+
+  /** Whether destroy() has run. */
+  private get _destroyed(): boolean {
+    return this._abort.signal.aborted;
+  }
 
   // Hierarchy cache
   private _hierarchyCache: Map<string, EptHierarchy> = new Map();
@@ -240,8 +246,6 @@ export class EptStreamingLoader {
   private _pendingLayerUpdate: boolean = false;
   private _updateBatchTimeout: ReturnType<typeof setTimeout> | null = null;
   private _onPointsLoaded?: (data: PointCloudData) => void;
-  // Set by destroy(); in-flight node loads check it after every await.
-  private _destroyed = false;
   private _isResetting: boolean = false;
 
   /**
@@ -264,15 +268,14 @@ export class EptStreamingLoader {
    *
    * @returns Initial info about the point cloud
    */
-  async initialize(): Promise<{
+  async initialize(signal?: AbortSignal): Promise<{
     bounds: PointCloudBounds;
     totalPoints: number;
     hasRGB: boolean;
     spacing: number;
   }> {
-    // Fetch and parse ept.json
     try {
-      const response = await fetch(`${this._baseUrl}/ept.json`);
+      const response = await fetch(`${this._baseUrl}/ept.json`, { signal });
       if (!response.ok) {
         throw new Error(`Failed to fetch ept.json: ${response.status} ${response.statusText}`);
       }
@@ -620,7 +623,7 @@ export class EptStreamingLoader {
     const url = `${this._baseUrl}/ept-hierarchy/${key}.json`;
     this._hierarchyLoading.add(key);
     try {
-      const response = await fetch(url);
+      const response = await fetch(url, { signal: this._abort.signal });
       if (!response.ok) {
         this._hierarchyFailures.set(key, Date.now());
         console.warn(`Failed to load hierarchy ${key}: ${response.status}`);
@@ -671,6 +674,9 @@ export class EptStreamingLoader {
         }
       }
     } catch (error) {
+      if (this._destroyed) {
+        return;
+      }
       this._hierarchyFailures.set(key, Date.now());
       console.warn(`Error loading hierarchy ${key}:`, error);
     } finally {
@@ -982,7 +988,10 @@ export class EptStreamingLoader {
 
       this._scheduleLayerUpdate();
     } catch (error) {
-      if (this._destroyed) return;
+      // Destroyed mid-load: the buffers are gone and nothing is waiting on this node.
+      if (this._destroyed) {
+        return;
+      }
       // Release the reserved space only when no later node has reserved after
       // it: otherwise a later node could be handed an overlapping range. A gap
       // left behind is reclaimed once no request is in flight
@@ -1076,6 +1085,7 @@ export class EptStreamingLoader {
         fp64: false,
       },
       worker: false,
+      core: { fetch: { signal: this._abort.signal } },
     }) as any;
     // The buffers are released once destroy() has run.
     if (this._destroyed) return;
@@ -1175,7 +1185,7 @@ export class EptStreamingLoader {
     node: EptCachedNode,
     startIndex: number
   ): Promise<void> {
-    const response = await fetch(url);
+    const response = await fetch(url, { signal: this._abort.signal });
     if (!response.ok) {
       throw new Error(`Failed to fetch binary data: ${response.status}`);
     }
@@ -1659,9 +1669,8 @@ export class EptStreamingLoader {
    * Destroys the streaming loader and cleans up resources.
    */
   destroy(): void {
-    // A fetch still in flight must not touch the buffers or update a layer
-    // after teardown.
-    this._destroyed = true;
+    this._abort.abort();
+    // A late layer update must not reach the released buffers.
     this._onPointsLoaded = undefined;
 
     if (this._updateBatchTimeout) {
