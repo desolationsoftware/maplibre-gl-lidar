@@ -70,7 +70,6 @@ function createAttributeArray(type: AttributeConfig['arrayType'], length: number
   }
 }
 
-
 /**
  * Creates a getter function from an ArrayBuffer for copc.js
  */
