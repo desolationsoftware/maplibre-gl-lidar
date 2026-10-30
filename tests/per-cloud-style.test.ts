@@ -10,6 +10,7 @@ vi.mock('@deck.gl/maplibre', () => ({ MapLibreOverlay: class {} }));
 interface FakeLayer {
   props: {
     pointSize: number;
+    coordinateOrigin: [number, number, number];
     data: {
       attributes: {
         getPosition: { value: Float32Array };
@@ -49,7 +50,9 @@ function setup(options: ConstructorParameters<typeof PointCloudManager>[1] = {})
   const manager = new PointCloudManager(overlay, { pointSize: 2, zOffset: 0, ...options });
   const layer = (id: string) => layers.get(`pointcloud-${id}-chunk0`)!;
   const colors = (id: string) => [...layer(id).props.data.attributes.getColor.value];
-  const z = (id: string) => layer(id).props.data.attributes.getPosition.value[2];
+  // The Z offset may be applied through the layer origin rather than the positions
+  const z = (id: string) =>
+    layer(id).props.coordinateOrigin[2] + layer(id).props.data.attributes.getPosition.value[2];
   return { manager, layer, colors, z };
 }
 
