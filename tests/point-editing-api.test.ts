@@ -32,7 +32,9 @@ function cloud(classes: number[]): PointCloudData {
 }
 
 function layerColors(layers: Map<string, unknown>, id: string): Uint8Array {
-  const layer = layers.get(`pointcloud-${id}-chunk0`) as {
+  // Layer ids carry a generation once a cloud's layers are rebuilt from scratch
+  const pattern = new RegExp(`^pointcloud-${id}-(g\\d+-)?chunk0$`);
+  const layer = [...layers].find(([layerId]) => pattern.test(layerId))?.[1] as {
     props: { data: { attributes: { getColor: { value: Uint8Array } } } };
   };
   return layer.props.data.attributes.getColor.value;

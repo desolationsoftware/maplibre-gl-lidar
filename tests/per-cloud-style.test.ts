@@ -48,7 +48,9 @@ function setup(options: ConstructorParameters<typeof PointCloudManager>[1] = {})
     removeLayer: (id: string) => layers.delete(id),
   } as unknown as DeckOverlay;
   const manager = new PointCloudManager(overlay, { pointSize: 2, zOffset: 0, ...options });
-  const layer = (id: string) => layers.get(`pointcloud-${id}-chunk0`)!;
+  // Layer ids carry a generation once a cloud's layers are rebuilt from scratch
+  const layer = (id: string) =>
+    [...layers].find(([layerId]) => new RegExp(`^pointcloud-${id}-(g\\d+-)?chunk0$`).test(layerId))![1];
   const colors = (id: string) => [...layer(id).props.data.attributes.getColor.value];
   // The Z offset may be applied through the layer origin rather than the positions
   const z = (id: string) =>
