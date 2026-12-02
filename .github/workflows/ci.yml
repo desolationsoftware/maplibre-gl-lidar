@@ -18,7 +18,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # Only pull request runs share a group (and so supersede each other). Every other run gets
+  # its own group, so back-to-back pushes to caltopo each finish and report a result; a
+  # shared group would cancel or drop the earlier one.
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -40,12 +43,18 @@ jobs:
         run: |
           git fetch --depth=1 origin main
           git show origin/main:package.json > "$RUNNER_TEMP/upstream-package.json"
+          # Log which commit was borrowed from so a stale `main` is visible in the run.
+          echo "Borrowing devDependencies from origin/main: $(git log -1 --format='%h %cs %s' origin/main)"
 
       - name: Apply CI overlay
         run: node .github/ci/overlay.mjs "$RUNNER_TEMP/upstream-package.json"
 
       - name: Install dependencies
-        run: npm ci
+        run: |
+          npm ci || {
+            echo "::error::npm ci failed. If it reports package.json and package-lock.json out of sync, a devDependency changed on origin/main and caltopo's package-lock.json needs regenerating."
+            exit 1
+          }
 
       - name: Run tests
         run: npm test

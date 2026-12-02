@@ -5,9 +5,12 @@
 // (npm ci, npm test, npm run build, npm run build:examples) therefore can't run as-is here.
 // This script restores just enough of upstream's setup for them to:
 //
-//   1. devDependencies: copied from upstream's package.json (this fork's `main`, which tracks
-//      opengeos/maplibre-gl-lidar), so they never drift from upstream. The versions are pinned
-//      by caltopo's package-lock.json, so `npm ci` stays reproducible.
+//   1. devDependencies: merged in from upstream's package.json (this fork's `main`, which tracks
+//      opengeos/maplibre-gl-lidar), so they never drift from upstream. Upstream wins on a name
+//      clash; any devDependency that exists only on caltopo is kept. The versions are pinned
+//      by caltopo's package-lock.json, so `npm ci` stays reproducible. That also means a
+//      devDependency added or changed on `main` fails `npm ci` until caltopo's lock is
+//      regenerated; the workflow says so when that happens.
 //   2. tsconfig.json: `"ignoreDeprecations": "6.0"`, which upstream sets and caltopo removed.
 //      Without it TypeScript 6 rejects caltopo's `moduleResolution: "node"` and `baseUrl`.
 //
@@ -28,16 +31,26 @@ if (!upstream.devDependencies || Object.keys(upstream.devDependencies).length ==
   process.exit(1);
 }
 const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
-pkg.devDependencies = upstream.devDependencies;
+const own = pkg.devDependencies ?? {};
+pkg.devDependencies = { ...own, ...upstream.devDependencies };
 writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
-console.log(`package.json: added ${Object.keys(upstream.devDependencies).length} devDependencies`);
+const kept = Object.keys(own).filter((name) => !(name in upstream.devDependencies));
+console.log(
+  `package.json: merged ${Object.keys(upstream.devDependencies).length} upstream devDependencies` +
+    (kept.length ? ` (kept ${kept.length} caltopo-only: ${kept.join(', ')})` : '')
+);
 
 // 2. tsconfig.json (JSON with comments, so edit it as text)
 const tsconfig = readFileSync('tsconfig.json', 'utf8');
-if (/"ignoreDeprecations"/.test(tsconfig)) {
+// Drop comments (leaving string literals alone) so a commented-out setting doesn't count as set.
+const withoutComments = tsconfig.replace(
+  /("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g,
+  (match, str) => str ?? ''
+);
+if (/"ignoreDeprecations"\s*:/.test(withoutComments)) {
   console.log('tsconfig.json: ignoreDeprecations already set');
 } else {
-  const patched = tsconfig.replace(/^(\s*)"baseUrl":/m, '$1"ignoreDeprecations": "6.0",\n$1"baseUrl":');
+  const patched = tsconfig.replace(/^([ \t]*)"baseUrl":/m, '$1"ignoreDeprecations": "6.0",\n$1"baseUrl":');
   if (patched === tsconfig) {
     console.error('tsconfig.json: could not find "baseUrl" to anchor ignoreDeprecations');
     process.exit(1);
