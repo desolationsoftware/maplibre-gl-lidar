@@ -1,0 +1,66 @@
+name: CI
+
+# Mirrors the checks upstream (opengeos/maplibre-gl-lidar) runs before shipping: its
+# docker-publish workflow builds an image that runs `npm ci`, `npm test`, `npm run build`
+# and `npm run build:examples` on pull requests, and deploy-pages and publish repeat the
+# same steps. Upstream only runs them for the `main` branch; this fork develops on `caltopo`
+# with stacked pull requests, so this runs for a pull request against any base branch.
+#
+# Deploy, publish and Docker image steps are deliberately not mirrored.
+
+on:
+  pull_request:
+  push:
+    branches: [caltopo]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Only pull request runs share a group (and so supersede each other). Every other run gets
+  # its own group, so back-to-back pushes to caltopo each finish and report a result; a
+  # shared group would cancel or drop the earlier one.
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      # caltopo has no devDependencies (it's a workspace member of sarsoft), so borrow
+      # upstream's. This fork's `main` tracks opengeos/maplibre-gl-lidar.
+      - name: Fetch upstream package.json
+        run: |
+          git fetch --depth=1 origin main
+          git show origin/main:package.json > "$RUNNER_TEMP/upstream-package.json"
+          # Log which commit was borrowed from so a stale `main` is visible in the run.
+          echo "Borrowing devDependencies from origin/main: $(git log -1 --format='%h %cs %s' origin/main)"
+
+      - name: Apply CI overlay
+        run: node .github/ci/overlay.mjs "$RUNNER_TEMP/upstream-package.json"
+
+      - name: Install dependencies
+        run: |
+          npm ci || {
+            echo "::error::npm ci failed. If it reports package.json and package-lock.json out of sync, a devDependency changed on origin/main and caltopo's package-lock.json needs regenerating."
+            exit 1
+          }
+
+      - name: Run tests
+        run: npm test
+
+      - name: Build library
+        run: npm run build
+
+      - name: Build examples
+        run: npm run build:examples
