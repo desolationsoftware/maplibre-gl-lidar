@@ -1,9 +1,10 @@
 import { createLazPerf, type LazPerf } from "laz-perf";
 import { createLazPerf as createWorkerLazPerf } from "laz-perf/lib/worker/index.js";
-import lazPerfWasmUrl from "laz-perf/lib/web/laz-perf.wasm?url";
 
 // One laz-perf instance shared by every COPC loader.
 let lazPerfInstance: Promise<LazPerf> | null = null;
+
+const lazPerfWasmUrl = 'https://unpkg.com/laz-perf@0.0.7/lib/web/laz-perf.wasm';
 
 /**
  * Returns the shared laz-perf instance used for COPC decompression.
