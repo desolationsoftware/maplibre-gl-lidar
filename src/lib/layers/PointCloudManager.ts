@@ -4,8 +4,8 @@ import { COORDINATE_SYSTEM } from '@deck.gl/core';
 import type { DeckOverlay } from '../core/DeckOverlay';
 import type { PointCloudData } from '../loaders/types';
 import type { ColormapName, ColorRangeConfig, ColorScheme, PointCloudBounds } from '../core/types';
-import type { PickedPointInfo, PointCloudLayerOptions } from './types';
-import { ColorSchemeProcessor, getSchemeFilterValues } from '../colorizers/ColorScheme';
+import type { PickedPointInfo, PointCloudLayerOptions, PointCloudStyleOverride } from './types';
+import { type ColorResult, ColorSchemeProcessor, getSchemeFilterValues } from '../colorizers/ColorScheme';
 
 // Web Mercator ground resolution at zoom 0 (meters/pixel at the equator) for a 512px tile.
 const WEB_MERCATOR_METERS_PER_PIXEL_AT_ZOOM_0 = 78271.51696402048;
@@ -41,7 +41,12 @@ interface ManagedPointCloud {
   chunkCount: number;
   /** Full range of the gradient-colored values, if the current scheme yielded one */
   dataBounds?: { min: number; max: number };
+  /** Per-cloud style overrides (null means use the manager-wide options) */
+  styleOverride: PointCloudStyleOverride | null;
 }
+
+/** The style fields whose change requires recomputing a cloud's colors. */
+const COLOR_OVERRIDE_KEYS = ['colorScheme', 'colormap', 'colorRange'] as const;
 
 /**
  * Manages deck.gl PointCloudLayer instances for visualization.
@@ -52,6 +57,8 @@ export class PointCloudManager {
   private _options: PointCloudLayerOptions;
   private _colorProcessor: ColorSchemeProcessor;
   private _lastComputedBounds?: { min: number; max: number };
+  /** Color bounds of each cloud that follows the manager-wide color settings */
+  private _globalColorBounds = new Map<string, { min: number; max: number }>();
 
   constructor(deckOverlay: DeckOverlay, options: Partial<PointCloudLayerOptions> = {}) {
     this._deckOverlay = deckOverlay;
@@ -86,24 +93,55 @@ export class PointCloudManager {
   }
 
   /**
+   * Computes a point cloud's colors with its effective style (its overrides on
+   * top of the manager-wide options). Only clouds that follow the manager-wide
+   * color settings update the bounds reported for the colorbar.
+   */
+  private _computeColors(
+    id: string,
+    data: PointCloudData,
+    override: PointCloudStyleOverride | null,
+  ): ColorResult {
+    const result = this._colorProcessor.getColorsWithBounds(
+      data,
+      override?.colorScheme ?? this._options.colorScheme,
+      {
+        usePercentile: this._options.usePercentile,
+        colormap: override?.colormap ?? this._options.colormap,
+        colorRange: override?.colorRange ?? this._options.colorRange,
+        hiddenClassifications: this._options.hiddenClassifications,
+        classificationStyles: this._options.classificationStyles,
+      },
+    );
+    const followsGlobalColors = !override || COLOR_OVERRIDE_KEYS.every((key) => override[key] === undefined);
+    if (result.bounds && followsGlobalColors) {
+      this._lastComputedBounds = result.bounds;
+      this._globalColorBounds.set(id, result.bounds);
+    } else {
+      this._globalColorBounds.delete(id);
+    }
+    return result;
+  }
+
+  /**
+   * Points the colorbar bounds at the most recent cloud that still follows the
+   * manager-wide colors, or clears them when none does. Called when a cloud
+   * stops supplying bounds (removed, or given a color override).
+   */
+  private _reselectBounds(): void {
+    this._lastComputedBounds = [...this._globalColorBounds.values()].pop();
+  }
+
+  /**
    * Adds a point cloud to the visualization.
    *
    * @param id - Unique identifier for the point cloud
    * @param data - Point cloud data (positions are already offsets from coordinateOrigin)
+   * @param style - Optional style overrides for this point cloud only
    */
-  addPointCloud(id: string, data: PointCloudData): void {
-    const result = this._colorProcessor.getColorsWithBounds(data, this._options.colorScheme, {
-      usePercentile: this._options.usePercentile,
-      colormap: this._options.colormap,
-      colorRange: this._options.colorRange,
-      hiddenClassifications: this._options.hiddenClassifications,
-      classificationStyles: this._options.classificationStyles,
-    });
-
-    // Store the computed bounds for colorbar display
-    if (result.bounds) {
-      this._lastComputedBounds = result.bounds;
-    }
+  addPointCloud(id: string, data: PointCloudData, style?: PointCloudStyleOverride): void {
+    const styleOverride = normalizeStyleOverride(style);
+    const result = this._computeColors(id, data, styleOverride);
 
     // Use the coordinate origin from the data - positions are already stored as offsets
     const coordinateOrigin = data.coordinateOrigin;
@@ -117,6 +155,7 @@ export class PointCloudManager {
       opacityOverride: null,
       chunkCount: 0,
       dataBounds: result.dataBounds,
+      styleOverride,
     });
     this._createLayer(id);
   }
@@ -141,6 +180,7 @@ export class PointCloudManager {
           visible: existing.visible,
           opacityOverride: existing.opacityOverride,
           chunkCount: existing.chunkCount,
+          styleOverride: existing.styleOverride,
         });
         this._createLayer(id);
       }
@@ -149,19 +189,7 @@ export class PointCloudManager {
 
     if (existing) {
       // Recalculate colors for new data
-      const result = this._colorProcessor.getColorsWithBounds(data, this._options.colorScheme, {
-        usePercentile: this._options.usePercentile,
-        colormap: this._options.colormap,
-        colorRange: this._options.colorRange,
-        hiddenClassifications: this._options.hiddenClassifications,
-        classificationStyles: this._options.classificationStyles,
-      });
-
-      // Store the computed bounds for colorbar display
-      if (result.bounds) {
-        this._lastComputedBounds = result.bounds;
-      }
-
+      const result = this._computeColors(id, data, existing.styleOverride);
       this._pointClouds.set(id, {
         id,
         data,
@@ -171,6 +199,7 @@ export class PointCloudManager {
         opacityOverride: existing.opacityOverride,
         chunkCount: existing.chunkCount,
         dataBounds: result.dataBounds,
+        styleOverride: existing.styleOverride,
       });
 
       // Recreate layers with new data
@@ -205,6 +234,7 @@ export class PointCloudManager {
       }
     }
     this._pointClouds.delete(id);
+    if (this._globalColorBounds.delete(id)) this._reselectBounds();
   }
 
   /**
@@ -267,27 +297,8 @@ export class PointCloudManager {
       // point cloud has the color-by attribute)
       this._lastComputedBounds = undefined;
       for (const [id, pc] of this._pointClouds) {
-        const result = this._colorProcessor.getColorsWithBounds(pc.data, this._options.colorScheme, {
-          usePercentile: this._options.usePercentile,
-          colormap: this._options.colormap,
-          colorRange: this._options.colorRange,
-          hiddenClassifications: this._options.hiddenClassifications,
-          classificationStyles: this._options.classificationStyles,
-        });
-
-        // Store the computed bounds for colorbar display
-        if (result.bounds) {
-          this._lastComputedBounds = result.bounds;
-        }
-
-        this._pointClouds.set(id, {
-          ...pc,
-          colors: result.colors,
-          coordinateOrigin: pc.coordinateOrigin,
-          visible: pc.visible,
-          opacityOverride: pc.opacityOverride,
-          dataBounds: result.dataBounds,
-        });
+        const result = this._computeColors(id, pc.data, pc.styleOverride);
+        this._pointClouds.set(id, { ...pc, colors: result.colors, dataBounds: result.dataBounds });
       }
     }
 
@@ -453,6 +464,44 @@ export class PointCloudManager {
   }
 
   /**
+   * Sets style overrides for one point cloud, replacing any it had. Fields left
+   * unset follow the manager-wide options, so `setPointCloudStyle(id, null)`
+   * (or `{}`) makes the cloud follow them entirely again. Colors are only
+   * recomputed when a color setting changed.
+   *
+   * @param id - Point cloud ID
+   * @param style - The overrides, or null to clear them
+   */
+  setPointCloudStyle(id: string, style: PointCloudStyleOverride | null): void {
+    const pc = this._pointClouds.get(id);
+    if (!pc) return;
+    const styleOverride = normalizeStyleOverride(style);
+    const colorsChanged = !sameColorOverrides(pc.styleOverride, styleOverride);
+    const result = colorsChanged ? this._computeColors(id, pc.data, styleOverride) : undefined;
+    this._pointClouds.set(id, {
+      ...pc,
+      styleOverride,
+      colors: result ? result.colors : pc.colors,
+      dataBounds: result ? result.dataBounds : pc.dataBounds,
+    });
+    if (colorsChanged && !this._globalColorBounds.has(id)) this._reselectBounds();
+    this._createLayer(id);
+  }
+
+  /**
+   * Gets the style overrides of one point cloud.
+   *
+   * @param id - Point cloud ID
+   * @returns A copy of the overrides (empty when the cloud follows the
+   *   manager-wide options), or undefined if not found
+   */
+  getPointCloudStyle(id: string): PointCloudStyleOverride | undefined {
+    const pc = this._pointClouds.get(id);
+    if (!pc) return undefined;
+    return cloneStyleOverride(pc.styleOverride) ?? {};
+  }
+
+  /**
    * Clears all point clouds.
    */
   clear(): void {
@@ -463,6 +512,8 @@ export class PointCloudManager {
       }
     }
     this._pointClouds.clear();
+    this._globalColorBounds.clear();
+    this._lastComputedBounds = undefined;
   }
 
   /**
@@ -501,15 +552,16 @@ export class PointCloudManager {
   }
 
   /**
-   * Gets the full range of the gradient-colored values across all point clouds.
-   * Used as the slider range for absolute color range controls.
+   * Gets the full range of the gradient-colored values across the point clouds
+   * on the manager-wide color scheme. Used as the slider range for absolute
+   * color range controls.
    *
    * @returns The combined range, or undefined if no point cloud yielded one
    */
   getDataBounds(): { min: number; max: number } | undefined {
     let bounds: { min: number; max: number } | undefined;
     for (const pc of this._pointClouds.values()) {
-      if (pc.dataBounds) {
+      if (pc.dataBounds && pc.styleOverride?.colorScheme === undefined) {
         bounds = bounds
           ? { min: Math.min(bounds.min, pc.dataBounds.min), max: Math.max(bounds.max, pc.dataBounds.max) }
           : pc.dataBounds;
@@ -601,10 +653,11 @@ export class PointCloudManager {
     const pc = this._pointClouds.get(id);
     if (!pc) return;
 
-    const { data, colors, coordinateOrigin, visible, opacityOverride } = pc;
+    const { data, colors, coordinateOrigin, visible, opacityOverride, styleOverride } = pc;
     const elevationRange = this._options.elevationRange;
     const filterRange = this._options.filterRange ?? null;
-    const zOffset = this._options.zOffset ?? 0;
+    const zOffset = styleOverride?.zOffset ?? this._options.zOffset ?? 0;
+    const pointSize = styleOverride?.pointSize ?? this._options.pointSize;
     const layerOpacity = opacityOverride ?? this._options.opacity;
 
     // Remove existing chunk layers first.
@@ -620,6 +673,7 @@ export class PointCloudManager {
 
     // Build filtered indices list. Schemes without a continuous domain have
     // no filter values, so the range filter passes every point.
+    // The range is in the manager-wide scheme's units, so per-cloud schemes are ignored.
     const filterValues = filterRange ? getSchemeFilterValues(data, this._options.colorScheme) : undefined;
     const filteredIndices: number[] = [];
 
@@ -740,7 +794,7 @@ export class PointCloudManager {
             getColor: { value: chunkColors, size: 4 },
           },
         },
-        ...this._getPointSizeProps(coordinateOrigin[1]),
+        ...this._getPointSizeProps(pointSize, coordinateOrigin[1]),
         opacity: layerOpacity,
         getNormal: [0, 0, 1],
         pickable: this._options.pickable,
@@ -751,7 +805,7 @@ export class PointCloudManager {
         // Force update when these values change
         updateTriggers: {
           getPosition: [elevationKey, filterKey, zOffsetKey, chunkSize],
-          getColor: [elevationKey, filterKey, chunkSize],
+          getColor: [elevationKey, filterKey, chunkSize, colors],
         },
       });
 
@@ -762,10 +816,13 @@ export class PointCloudManager {
   }
 
   /**
-   * Gets the deck.gl size props for a point cloud at the given latitude.
+   * Gets the deck.gl size props for a point size at the given latitude.
    */
-  private _getPointSizeProps(latitudeDeg: number): { pointSize: number; sizeUnits: 'pixels' | 'meters' } {
-    const { pointSize, pointSizeReferenceZoom, minPointSizeMeters } = this._options;
+  private _getPointSizeProps(
+    pointSize: number,
+    latitudeDeg: number,
+  ): { pointSize: number; sizeUnits: 'pixels' | 'meters' } {
+    const { pointSizeReferenceZoom, minPointSizeMeters } = this._options;
     if (pointSizeReferenceZoom === undefined) {
       return { pointSize, sizeUnits: 'pixels' };
     }
@@ -783,4 +840,43 @@ export class PointCloudManager {
       this._createLayer(id);
     }
   }
+}
+
+/**
+ * Drops unset fields from a style override, returning null when nothing is
+ * overridden, so an empty override behaves exactly like no override.
+ */
+function normalizeStyleOverride(
+  style: PointCloudStyleOverride | null | undefined,
+): PointCloudStyleOverride | null {
+  if (!style) return null;
+  const entries = Object.entries(style).filter(([, value]) => value !== undefined);
+  return entries.length ? cloneStyleOverride(Object.fromEntries(entries) as PointCloudStyleOverride) : null;
+}
+
+/**
+ * Copies a style override, including its nested color settings, so the stored
+ * override never shares mutable objects with a caller.
+ */
+function cloneStyleOverride(style: PointCloudStyleOverride | null): PointCloudStyleOverride | null {
+  if (!style) return null;
+  const copy = { ...style };
+  if (style.colorRange) copy.colorRange = { ...style.colorRange };
+  if (typeof style.colorScheme === 'object') {
+    const { colors, domain } = style.colorScheme;
+    copy.colorScheme = {
+      ...style.colorScheme,
+      ...(colors && { colors: [...colors] }),
+      ...(domain && { domain: [domain[0], domain[1]] }),
+    };
+  }
+  return copy;
+}
+
+/** Whether two overrides have the same color settings, compared by value. */
+function sameColorOverrides(
+  a: PointCloudStyleOverride | null,
+  b: PointCloudStyleOverride | null,
+): boolean {
+  return COLOR_OVERRIDE_KEYS.every((key) => JSON.stringify(a?.[key]) === JSON.stringify(b?.[key]));
 }

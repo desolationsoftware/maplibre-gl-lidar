@@ -1,6 +1,6 @@
 {
   "name": "maplibre-gl-lidar",
-  "version": "0.21.0",
+  "version": "0.22.0",
   "description": "A MapLibre GL JS plugin for visualizing LiDAR point clouds using deck.gl",
   "type": "module",
   "main": "./src/index.ts",
@@ -73,6 +73,7 @@
     "@loaders.gl/core": ">=4.4.2",
     "@loaders.gl/las": ">=4.4.2",
     "copc": ">=0.0.8",
+    "laz-perf": "^0.0.7",
     "maplibre-gl-layer-control": ">=0.14.1",
     "proj4": ">=2.20.8"
   },

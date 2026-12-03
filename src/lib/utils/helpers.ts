@@ -54,13 +54,6 @@ export function generateId(prefix?: string): string {
 }
 
 /**
- * Whether a URL points at an EPT dataset's `ept.json`.
- */
-export function isEptUrl(url: string): boolean {
-  return url.endsWith('/ept.json') || url.includes('/ept.json?');
-}
-
-/**
  * Load priority for an octree node. Lower values load first.
  *
  * Nodes load coarse-to-fine, nearest the viewport center first within a depth, so a
