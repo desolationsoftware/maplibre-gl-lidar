@@ -93,6 +93,7 @@ const DEFAULT_OPTIONS: Required<StreamingLoaderOptions> = {
   minDetailZoom: 10,
   maxOctreeDepth: 20,
   maxSubtreesPerViewport: 60, // Not used by COPC, but required by interface
+  useWorkers: false,
 };
 
 /**
@@ -1029,7 +1030,7 @@ export class CopcStreamingLoader {
         pointCount: node.pointCount,
         // Until detected, ask for every extra dimension
         extraDimensions: this._dimensionsDetected ? Object.keys(this._extraAttributes) : null,
-      });
+      }, this._options.useWorkers);
       if (!this._positions) {
         // Destroyed while decoding: the buffers are gone
         return;

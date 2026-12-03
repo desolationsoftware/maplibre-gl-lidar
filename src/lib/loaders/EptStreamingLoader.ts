@@ -82,6 +82,7 @@ const DEFAULT_OPTIONS: Required<StreamingLoaderOptions> = {
   minDetailZoom: 10,
   maxOctreeDepth: 20,
   maxSubtreesPerViewport: 60,
+  useWorkers: false,
 };
 
 /**
@@ -1121,7 +1122,7 @@ export class EptStreamingLoader {
   }
 
   /**
-   * Decodes a LAZ node, in a worker when possible.
+   * Decodes a LAZ node, in a worker when enabled and possible.
    *
    * @param buffer - The LAZ file's bytes
    * @param node - Node being loaded
@@ -1140,7 +1141,7 @@ export class EptStreamingLoader {
       extraDimensions: this._dimensionsDetected
         ? Object.keys(this._extraAttributes)
         : (this._metadata?.schema ?? []).map((dim) => dim.name).filter((name) => !CORE_DIMENSIONS.has(name)),
-    });
+    }, this._options.useWorkers);
     if (this._destroyed) {
       throw new Error(`Destroyed while decoding EPT node ${node.key}`);
     }

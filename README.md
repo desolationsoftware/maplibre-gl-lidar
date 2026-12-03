@@ -282,6 +282,7 @@ interface LidarControlOptions {
   streamingPointBudget?: number; // Max points for streaming (default: 5000000)
   streamingMaxConcurrentRequests?: number; // Concurrent node requests (default: 4)
   streamingViewportDebounceMs?: number; // Viewport change debounce (default: 150)
+  streamingUseWorkers?: boolean; // Decode LAZ in web workers (default: false)
 
   // Tile mode (map-following tile pyramid)
   tileMode?: boolean; // Start with tile mode on (default: false)

@@ -117,13 +117,17 @@ function stopWorkers(): void {
 }
 
 /**
- * Decodes LAZ point data in a worker, or on the main thread when workers are unavailable.
+ * Decodes LAZ point data in a worker, or on the main thread when workers are disabled or unavailable.
  *
  * @param request - What to decode. Its bytes must fill their whole buffer, which is
  *   transferred to the worker, so the caller can't use it afterwards.
+ * @param useWorkers - Whether to decode in a worker
  * @returns The decoded points
  */
-export async function decodeLaz(request: DecodeRequest): Promise<PointBuffers> {
+export async function decodeLaz(request: DecodeRequest, useWorkers: boolean): Promise<PointBuffers> {
+  if (!useWorkers) {
+    return decodeLazPoints(request);
+  }
   workers ??= startWorkers();
   if (workers.length === 0) {
     return decodeLazPoints(request);

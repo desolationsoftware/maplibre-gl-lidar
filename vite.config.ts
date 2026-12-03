@@ -33,6 +33,10 @@ export default defineConfig({
     ],
   },
   assetsInclude: ['**/*.wasm'],
+  // maplibre-gl loads its worker relative to its own module URL, which breaks when pre-bundled
+  optimizeDeps: {
+    exclude: ['maplibre-gl'],
+  },
   build: {
     lib: {
       entry: {
