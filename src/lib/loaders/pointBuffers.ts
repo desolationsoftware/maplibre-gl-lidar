@@ -21,7 +21,7 @@ export function grownCapacity(capacity: number, needed: number, budget: number):
 
 /**
  * Capacity to shrink buffers holding `used` points to once they are oversized.
- * Shrink the capacity if an array is more than 4x larger than the number of points it stores.
+ * Shrinks once capacity exceeds 8x `used`, down to 4x `used`.
  */
 export function fittedCapacity(capacity: number, used: number, budget: number): number {
   if (capacity <= budget && used * 8 >= capacity) {

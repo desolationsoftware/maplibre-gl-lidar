@@ -20,7 +20,7 @@ export class DeckOverlay {
   private _container: HTMLDivElement | null = null;
   private readonly _interleaved: boolean;
 
-  constructor(map: MapLibreMap, interleaved: boolean) {
+  constructor(map: MapLibreMap, interleaved: boolean = false) {
     this._map = map;
     this._interleaved = interleaved;
     this._layers = new Map();

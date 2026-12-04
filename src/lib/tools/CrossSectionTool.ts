@@ -34,7 +34,7 @@ export class CrossSectionTool {
    * @param map - MapLibre map instance
    * @param deckOverlay - DeckOverlay instance for rendering
    */
-  constructor(map: MapLibreMap, deckOverlay: DeckOverlay, interleaved: boolean) {
+  constructor(map: MapLibreMap, deckOverlay: DeckOverlay, interleaved: boolean = false) {
     this._map = map;
     this._deckOverlay = deckOverlay;
     this._interleaved = interleaved;

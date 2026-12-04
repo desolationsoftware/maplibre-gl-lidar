@@ -208,7 +208,7 @@ export class LidarControl implements IControl {
       terrainEnabled: this._options.terrainEnabled ?? false,
       // onAdd turns tile mode on if requested, which is what sets this.
       tileMode: false,
-      tileModeAvailable: !!this._options.tileSource.url,
+      tileModeAvailable: !!this._options.tileSource?.url,
     };
     this._loader = new PointCloudLoader();
 
@@ -1751,7 +1751,7 @@ export class LidarControl implements IControl {
    * @param enabled - Whether tiles should follow the map
    */
   setTileMode(enabled: boolean): void {
-    if (enabled && !this._options.tileSource.url) {
+    if (enabled && !this._options.tileSource?.url) {
       console.warn('LidarControl: tile mode requires tileSource.url');
       return;
     }
@@ -2036,7 +2036,10 @@ export class LidarControl implements IControl {
       this._emitWithData('unload', { pointCloud: { id } });
     } else {
       // Tile mode would otherwise keep tracking the tiles torn down below.
-      this.setTileMode(false);
+      // Skipped when already stopped, so teardown keeps the tileMode option.
+      if (this._tileSource != null) {
+        this.setTileMode(false);
+      }
 
       // Stop all streaming datasets (COPC and EPT)
       const streamingIds = [
