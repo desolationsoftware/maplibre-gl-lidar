@@ -1,4 +1,10 @@
 /**
+ * Padding around the viewport, as a fraction of its width and height on each side, within
+ * which point cloud data is loaded and kept.
+ */
+export const VIEWPORT_BUFFER_FACTOR = 0.2;
+
+/**
  * Clamps a value between a minimum and maximum.
  *
  * @param value - The value to clamp
@@ -8,6 +14,45 @@
  */
 export function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
+}
+
+/**
+ * Clamps latitude and longitude values to valid WGS84 ranges.
+ * Latitude is clamped to [-90, 90] and longitude to [-180, 180].
+ * Logs a warning if clamping occurs and a context is given.
+ *
+ * @param lng - Longitude value
+ * @param lat - Latitude value
+ * @param context - Context string for logging,  empty to clamp silently
+ * @returns Clamped [lng, lat] tuple
+ */
+export function clampLatLng(lng: number, lat: number, context: string = ''): [ number, number ] {
+  const clampedLng = clamp(lng, -180, 180);
+  const clampedLat = clamp(lat, -90, 90);
+
+  if (context && (clampedLng !== lng || clampedLat !== lat)) {
+    console.warn(
+      `Clamped transformed coordinates to valid WGS84 range (${context}):`,
+      `[${lng.toFixed(6)}, ${lat.toFixed(6)}] -> [${clampedLng.toFixed(6)}, ${clampedLat.toFixed(6)}]`,
+    );
+  }
+
+  return [ clampedLng, clampedLat ];
+}
+
+/** Folds a longitude into [-180, 180). */
+export function normalizeLng(lng: number): number {
+  return (lng % 360 + 360 + 180) % 360 - 180;
+}
+
+/**
+ * Converts a LAS color channel to 8 bits, leaving values that are already 8-bit as they are.
+ *
+ * @param value - Color channel value, 8 or 16 bit
+ * @returns The 8-bit value
+ */
+export function toUint8Color(value: number): number {
+  return value > 255 ? value >> 8 : value;
 }
 
 /**
@@ -66,6 +111,41 @@ export function generateId(prefix?: string): string {
  */
 export function nodeLoadPriority(depth: number, distanceFromCenter: number): number {
   return depth * 1000 + distanceFromCenter;
+}
+
+/**
+ * A node the viewport wants, for deciding which loaded nodes fit the point budget.
+ */
+export interface BudgetCandidate {
+  key: string;
+  pointCount: number;
+  priority: number;
+  loaded: boolean;
+}
+
+/**
+ * Keys of the loaded candidates that fit within `budget` when every candidate, loaded or
+ * not, is taken in priority order. Stops at the first that doesn't fit, as loading does, so
+ * loaded nodes past that point give way to nodes that load before them. Nodes larger than
+ * the whole budget are skipped, since loading skips them too.
+ */
+export function loadedKeysWithinBudget(candidates: BudgetCandidate[], budget: number): Set<string> {
+  const sorted = [ ...candidates ].sort((a, b) => a.priority - b.priority);
+  const keep = new Set<string>();
+  let used = 0;
+  for (const candidate of sorted) {
+    if (candidate.pointCount > budget) {
+      continue;
+    }
+    if (used + candidate.pointCount > budget) {
+      break;
+    }
+    used += candidate.pointCount;
+    if (candidate.loaded) {
+      keep.add(candidate.key);
+    }
+  }
+  return keep;
 }
 
 /**
@@ -188,35 +268,44 @@ export function computePercentile(
   percentile: number,
   maxSamples: number = 100000
 ): number {
-  // Sample the array if it's too large (stratified sampling for better
-  // representation), skipping NaN
+  const sorted = sortedSample(arr, maxSamples);
+  return sorted.length === 0 ? 0 : percentileOfSorted(sorted, percentile);
+}
+
+/**
+ * Samples up to `maxSamples` values, evenly spaced (stratified sampling for better
+ * representation), skipping NaN, and sorts them.
+ */
+function sortedSample(arr: ArrayLike<number>, maxSamples: number): Float64Array {
   const count = Math.min(arr.length, maxSamples);
   const step = arr.length / count;
-  const values: number[] = [];
+  const values = new Float64Array(count);
+  let length = 0;
   for (let i = 0; i < count; i++) {
     const value = arr[Math.floor(i * step)];
     if (!Number.isNaN(value)) {
-      values.push(value);
+      values[length++] = value;
     }
   }
-  if (values.length === 0) return 0;
+  // A typed array sorts numerically without a comparator, much faster than an array of numbers
+  return values.subarray(0, length).sort();
+}
 
-  // Sort the sampled values
-  values.sort((a, b) => a - b);
-
-  // Compute the index for the percentile
-  const p = percentile / 100;
-  const index = p * (values.length - 1);
+/**
+ * The value at `percentile` (0-100) of non-empty sorted values, interpolating linearly between
+ * the two closest values.
+ */
+function percentileOfSorted(sorted: Float64Array, percentile: number): number {
+  const index = (percentile / 100) * (sorted.length - 1);
   const lower = Math.floor(index);
   const upper = Math.ceil(index);
 
   if (lower === upper) {
-    return values[lower];
+    return sorted[lower];
   }
 
-  // Linear interpolation between the two closest values
   const fraction = index - lower;
-  return values[lower] * (1 - fraction) + values[upper] * fraction;
+  return sorted[lower] * (1 - fraction) + sorted[upper] * fraction;
 }
 
 /**
@@ -234,8 +323,10 @@ export function computePercentileBounds(
 ): { min: number; max: number } {
   if (arr.length === 0) return { min: 0, max: 1 };
 
-  const min = computePercentile(arr, lowerPercentile);
-  const max = computePercentile(arr, upperPercentile);
+  // Both percentiles come from the same sample, so it's only sorted once
+  const sorted = sortedSample(arr, 100000);
+  const min = sorted.length === 0 ? 0 : percentileOfSorted(sorted, lowerPercentile);
+  const max = sorted.length === 0 ? 0 : percentileOfSorted(sorted, upperPercentile);
 
   // Ensure we have a valid range
   if (min === max) {
@@ -243,5 +334,12 @@ export function computePercentileBounds(
   }
 
   return { min, max };
+}
+
+/**
+ * Checks whether two optional bounds are equal.
+ */
+export function boundsEqual(a?: { min: number; max: number }, b?: { min: number; max: number }): boolean {
+  return a === b || (a !== undefined && b !== undefined && a.min === b.min && a.max === b.max);
 }
 

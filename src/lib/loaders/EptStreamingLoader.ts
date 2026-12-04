@@ -1,110 +1,15 @@
-import { load } from '@loaders.gl/core';
-import { LAZRsLoader } from '@loaders.gl/las';
 import proj4 from 'proj4';
 import type { NodeKey, StreamingLoaderEvent, StreamingLoaderEventHandler, StreamingLoaderOptions, StreamingProgressEvent, ViewportInfo } from './streaming-types';
 import type { EptCachedNode, EptDimension, EptHierarchy, EptMetadata, ParsedDimension } from './ept-types';
 import type { AttributeArray, ExtraPointAttributes, PointCloudData, PointNodeRange } from './types';
 import type { PointCloudBounds } from '../core/types';
-import { compareNodePriority, nodeLoadPriority } from '../utils/helpers';
+import { type BudgetCandidate, clampLatLng, compareNodePriority, loadedKeysWithinBudget, nodeLoadPriority, VIEWPORT_BUFFER_FACTOR } from '../utils/helpers';
+import { fittedCapacity, grownCapacity, initialCapacity, resizedArray } from './pointBuffers';
+import { CORE_DIMENSIONS, createAttributeArray, DIMENSION_CONFIGS, type PointBuffers, writeDecodedPoints } from './lazDecode';
+import { decodeLaz } from './lazDecodePool';
 
-/**
- * Configuration for attribute storage types
- */
-interface AttributeConfig {
-  arrayType: 'float64' | 'float32' | 'uint32' | 'uint16' | 'uint8' | 'int32' | 'int16' | 'int8';
-}
-
-/**
- * Known LAS dimension configurations
- */
-const DIMENSION_CONFIGS: Record<string, AttributeConfig> = {
-  'GpsTime': { arrayType: 'float64' },
-  'ReturnNumber': { arrayType: 'uint8' },
-  'NumberOfReturns': { arrayType: 'uint8' },
-  'ScanDirectionFlag': { arrayType: 'uint8' },
-  'EdgeOfFlightLine': { arrayType: 'uint8' },
-  'ScanAngleRank': { arrayType: 'int8' },
-  'ScanAngle': { arrayType: 'float32' },
-  'UserData': { arrayType: 'uint8' },
-  'PointSourceId': { arrayType: 'uint16' },
-  'ScannerChannel': { arrayType: 'uint8' },
-  'Synthetic': { arrayType: 'uint8' },
-  'KeyPoint': { arrayType: 'uint8' },
-  'Withheld': { arrayType: 'uint8' },
-  'Overlap': { arrayType: 'uint8' },
-  'ClassFlags': { arrayType: 'uint8' },
-  'Nir': { arrayType: 'uint16' },
-  'NearInfrared': { arrayType: 'uint16' },
-  'OriginId': { arrayType: 'uint32' },
-};
-
-/**
- * Core dimensions that are handled separately
- */
-const CORE_DIMENSIONS = new Set([
-  'X', 'Y', 'Z',
-  'Intensity',
-  'Classification',
-  'Red', 'Green', 'Blue',
-]);
-
-/**
- * Creates a typed array of the appropriate type
- */
-function createAttributeArray(type: AttributeConfig['arrayType'], length: number): AttributeArray {
-  switch (type) {
-    case 'float64': return new Float64Array(length);
-    case 'float32': return new Float32Array(length);
-    case 'uint32': return new Uint32Array(length);
-    case 'uint16': return new Uint16Array(length);
-    case 'uint8': return new Uint8Array(length);
-    case 'int32': return new Int32Array(length);
-    case 'int16': return new Int16Array(length);
-    case 'int8': return new Int8Array(length);
-    default: return new Float32Array(length);
-  }
-}
-
-/**
- * Clamps latitude and longitude values to valid WGS84 ranges.
- * Latitude is clamped to [-90, 90] and longitude to [-180, 180].
- * Logs a warning if clamping occurs.
- *
- * @param lng - Longitude value
- * @param lat - Latitude value
- * @param context - Context string for logging (e.g., "header bounds", "node bounds")
- * @returns Clamped [lng, lat] tuple
- */
-function clampLatLng(lng: number, lat: number, context: string = ''): [number, number] {
-  let clampedLng = lng;
-  let clampedLat = lat;
-  let wasClamped = false;
-
-  if (lat > 90) {
-    clampedLat = 90;
-    wasClamped = true;
-  } else if (lat < -90) {
-    clampedLat = -90;
-    wasClamped = true;
-  }
-
-  if (lng > 180) {
-    clampedLng = 180;
-    wasClamped = true;
-  } else if (lng < -180) {
-    clampedLng = -180;
-    wasClamped = true;
-  }
-
-  if (wasClamped && context) {
-    console.warn(
-      `EPT: Clamped transformed coordinates to valid WGS84 range${context ? ` (${context})` : ''}:`,
-      `[${lng.toFixed(6)}, ${lat.toFixed(6)}] -> [${clampedLng.toFixed(6)}, ${clampedLat.toFixed(6)}]`
-    );
-  }
-
-  return [clampedLng, clampedLat];
-}
+/** How long a node that failed to load waits before it is tried again. */
+const NODE_RETRY_COOLDOWN_MS = 5000;
 
 /**
  * Extracts the PROJCS section from a WKT string (handles COMPD_CS)
@@ -163,6 +68,11 @@ function getVerticalUnitConversionFactor(wkt: string): number {
 }
 
 /**
+ * How long loaded nodes accumulate before the layer is rebuilt.
+ */
+const LAYER_UPDATE_BATCH_MS = 100;
+
+/**
  * Default options for streaming loader
  */
 const DEFAULT_OPTIONS: Required<StreamingLoaderOptions> = {
@@ -172,6 +82,7 @@ const DEFAULT_OPTIONS: Required<StreamingLoaderOptions> = {
   minDetailZoom: 10,
   maxOctreeDepth: 20,
   maxSubtreesPerViewport: 60,
+  useWorkers: false,
 };
 
 /**
@@ -187,6 +98,12 @@ export class EptStreamingLoader {
   private _baseUrl: string;
   private _options: Required<StreamingLoaderOptions>;
   private _metadata: EptMetadata | null = null;
+  private readonly _abort = new AbortController();
+
+  /** Whether destroy() has run. */
+  private get _destroyed(): boolean {
+    return this._abort.signal.aborted;
+  }
 
   // Hierarchy cache
   private _hierarchyCache: Map<string, EptHierarchy> = new Map();
@@ -199,6 +116,8 @@ export class EptStreamingLoader {
   private _nodeCache: Map<string, EptCachedNode> = new Map();
 
   // Point data buffers
+  /** Points the buffers have room for. Grows as points load and shrinks on eviction. */
+  private _capacity: number = 0;
   private _positions: Float32Array | null = null;
   private _colors: Uint8Array | null = null;
   private _intensities: Float32Array | null = null;
@@ -209,7 +128,22 @@ export class EptStreamingLoader {
 
   // Loading state
   private _loadingQueue: EptCachedNode[] = [];
+  /** Nodes between the start of their fetch and the end of their decode. */
   private _activeRequests: number = 0;
+  /**
+   * Nodes whose data is still downloading.
+   * This is what `maxConcurrentRequests` caps
+   */
+  private _activeFetches: number = 0;
+  /**
+   * Points of the nodes still downloading or decoding. They count against the point budget,
+   * but their buffer space is only reserved once decoded and written in the same task, so a
+   * failed load never leaves a hole beneath later nodes, and no reserved range is drawn
+   * before it is written.
+   */
+  private _unreservedPoints: number = 0;
+  /** In-flight node downloads, so ones the viewport has left can be abandoned. */
+  private _nodeFetchControllers: Map<EptCachedNode, AbortController> = new Map();
   private _paused = false;
   private _hasReservationGaps = false;
   private _totalLoadedPoints: number = 0;
@@ -218,6 +152,8 @@ export class EptStreamingLoader {
 
   // Coordinate transformation
   private _transformer: ((coord: [number, number]) => [number, number]) | null = null;
+  /** proj4 definition `_transformer` was built from, for decode workers to build their own. */
+  private _projection: string | null = null;
   private _verticalUnitFactor: number = 1.0;
   private _needsTransform: boolean = false;
   private _spacingInMeters: number = 0;
@@ -227,6 +163,7 @@ export class EptStreamingLoader {
   private _hasIntensity: boolean = false;
   private _totalPointsInFile: number = 0;
   private _pointByteLength: number = 0;
+  /** Dimension getters for binary point records; empty for other data types. */
   private _parsedSchema: ParsedDimension[] = [];
 
   // Extra dimensions detection
@@ -238,10 +175,10 @@ export class EptStreamingLoader {
 
   // Batched layer update
   private _pendingLayerUpdate: boolean = false;
+  /** First point written since the last layer update, so the layer only rebuilds what changed */
+  private _changedFrom: number = 0;
   private _updateBatchTimeout: ReturnType<typeof setTimeout> | null = null;
   private _onPointsLoaded?: (data: PointCloudData) => void;
-  // Set by destroy(); in-flight node loads check it after every await.
-  private _destroyed = false;
   private _isResetting: boolean = false;
 
   /**
@@ -264,15 +201,14 @@ export class EptStreamingLoader {
    *
    * @returns Initial info about the point cloud
    */
-  async initialize(): Promise<{
+  async initialize(signal?: AbortSignal): Promise<{
     bounds: PointCloudBounds;
     totalPoints: number;
     hasRGB: boolean;
     spacing: number;
   }> {
-    // Fetch and parse ept.json
     try {
-      const response = await fetch(`${this._baseUrl}/ept.json`);
+      const response = await fetch(`${this._baseUrl}/ept.json`, { signal });
       if (!response.ok) {
         throw new Error(`Failed to fetch ept.json: ${response.status} ${response.statusText}`);
       }
@@ -291,12 +227,14 @@ export class EptStreamingLoader {
     // Handle both 'numPoints' (standard) and 'points' (some older versions)
     this._totalPointsInFile = this._metadata.numPoints ?? (this._metadata as unknown as { points?: number }).points ?? 0;
 
-    // Parse schema to build dimension getters
-    this._parseSchema();
+    // Only binary data is read with schema getters
+    if (this._metadata.dataType === 'binary') {
+      this._parseSchema();
+    }
 
     // Check for color and intensity
-    this._hasColor = this._parsedSchema.some(p => p.dimension.name === 'Red');
-    this._hasIntensity = this._parsedSchema.some(p => p.dimension.name === 'Intensity');
+    this._hasColor = this._metadata.schema.some(dim => dim.name === 'Red');
+    this._hasIntensity = this._metadata.schema.some(dim => dim.name === 'Intensity');
 
     // Setup coordinate transformation if WKT is available
     if (this._metadata.srs?.wkt) {
@@ -305,6 +243,7 @@ export class EptStreamingLoader {
         const projConverter = proj4(wktToUse, 'EPSG:4326');
         this._transformer = (coord: [number, number]) =>
           projConverter.forward(coord) as [number, number];
+        this._projection = wktToUse;
         this._needsTransform = true;
         this._verticalUnitFactor = getVerticalUnitConversionFactor(this._metadata.srs.wkt);
       } catch (e) {
@@ -471,12 +410,49 @@ export class EptStreamingLoader {
    * Pre-allocates buffers for the point budget.
    */
   private _allocateBuffers(): void {
-    const budget = this._options.pointBudget;
-    this._positions = new Float32Array(budget * 3);
-    this._intensities = new Float32Array(budget);
-    this._classifications = new Uint8Array(budget);
+    const capacity = initialCapacity(this._options.pointBudget);
+    this._positions = new Float32Array(capacity * 3);
+    this._intensities = new Float32Array(capacity);
+    this._classifications = new Uint8Array(capacity);
     if (this._hasColor) {
-      this._colors = new Uint8Array(budget * 4);
+      this._colors = new Uint8Array(capacity * 4);
+    }
+    this._capacity = capacity;
+  }
+
+  /**
+   * Reallocates the buffers to hold `capacity` points, keeping every reserved point. Only
+   * safe between writes: decodes look the buffers up when they copy points in.
+   */
+  private _resizeBuffers(capacity: number): void {
+    const keep = this._totalLoadedPoints;
+    this._positions = resizedArray(this._positions!, capacity * 3, keep * 3);
+    this._intensities = resizedArray(this._intensities!, capacity, keep);
+    this._classifications = resizedArray(this._classifications!, capacity, keep);
+    if (this._colors) {
+      this._colors = resizedArray(this._colors, capacity * 4, keep * 4);
+    }
+    for (const [ name, arr ] of Object.entries(this._extraAttributes)) {
+      this._extraAttributes[name] = resizedArray(arr, capacity, keep);
+    }
+    this._capacity = capacity;
+  }
+
+  /** Grows the buffers, if needed, to hold `needed` points. */
+  private _ensureCapacity(needed: number): void {
+    const capacity = grownCapacity(this._capacity, needed, this._options.pointBudget);
+    if (capacity !== this._capacity) {
+      this._resizeBuffers(capacity);
+    }
+  }
+
+  /** Shrinks the buffers once they are oversized for the loaded points or the budget. */
+  private _fitCapacity(): void {
+    const capacity = fittedCapacity(this._capacity, this._totalLoadedPoints, this._options.pointBudget);
+    if (capacity !== this._capacity) {
+      this._resizeBuffers(capacity);
+      // The layer holds views of the old buffers until it's updated.
+      this._scheduleLayerUpdate();
     }
   }
 
@@ -570,11 +546,11 @@ export class EptStreamingLoader {
   ): boolean {
     const [west, south, east, north] = viewport.bounds;
 
-    // Add 20% buffer around viewport
+    // Add a buffer around viewport
     const width = east - west;
     const height = north - south;
-    const bufferX = width * 0.2;
-    const bufferY = height * 0.2;
+    const bufferX = width * VIEWPORT_BUFFER_FACTOR;
+    const bufferY = height * VIEWPORT_BUFFER_FACTOR;
 
     const bufferedWest = west - bufferX;
     const bufferedEast = east + bufferX;
@@ -620,7 +596,7 @@ export class EptStreamingLoader {
     const url = `${this._baseUrl}/ept-hierarchy/${key}.json`;
     this._hierarchyLoading.add(key);
     try {
-      const response = await fetch(url);
+      const response = await fetch(url, { signal: this._abort.signal });
       if (!response.ok) {
         this._hierarchyFailures.set(key, Date.now());
         console.warn(`Failed to load hierarchy ${key}: ${response.status}`);
@@ -671,6 +647,9 @@ export class EptStreamingLoader {
         }
       }
     } catch (error) {
+      if (this._destroyed) {
+        return;
+      }
       this._hierarchyFailures.set(key, Date.now());
       console.warn(`Error loading hierarchy ${key}:`, error);
     } finally {
@@ -758,36 +737,14 @@ export class EptStreamingLoader {
 
     // Second pass: collect loadable nodes
     const nodesToLoad: EptCachedNode[] = [];
-    const retryCooldownMs = 5000; // Wait 5 seconds before retrying failed nodes
 
     for (const [, node] of this._nodeCache) {
-      const depth = node.keyArray[0];
-
-      // Skip subtree placeholders (they have no point data)
-      if (node.state === 'subtree') continue;
-
-      // Skip permanently failed nodes
-      if (node.state === 'error') continue;
-
-      // Skip nodes that recently failed (cooldown period)
-      if (node.lastFailedAt && (now - node.lastFailedAt) < retryCooldownMs) {
-        continue;
-      }
-
-      // Skip nodes deeper than we need
-      // Use +2 to allow loading slightly more detailed nodes for better coverage
-      if (depth > targetDepth + 2) continue;
-
-      // Check viewport intersection
-      if (!this._boundsIntersectsViewport(node.boundsWgs84, viewport)) {
-        continue;
-      }
+      if (!this._viewportWantsNode(node, viewport, now)) continue;
 
       // Add to load list if not already loaded/loading
       if (node.state !== 'loaded' && node.state !== 'loading') {
         // Coarse-to-fine, then nearest-first within a depth
-        const distPriority = this._calculateNodePriority(node.boundsWgs84, viewport);
-        node.priority = nodeLoadPriority(depth, distPriority);
+        node.priority = this._nodeLoadPriority(node, viewport);
         nodesToLoad.push(node);
       }
     }
@@ -796,6 +753,48 @@ export class EptStreamingLoader {
     nodesToLoad.sort(compareNodePriority);
 
     return nodesToLoad;
+  }
+
+  /**
+   * Whether a node is one the viewport loads: it holds points, hasn't failed recently,
+   * intersects the viewport and is no deeper than the viewport needs.
+   */
+  private _viewportWantsNode(node: EptCachedNode, viewport: ViewportInfo, now: number): boolean {
+    // Subtree placeholders have no point data
+    if (node.state === 'subtree' || node.state === 'error') return false;
+    if (node.lastFailedAt && (now - node.lastFailedAt) < NODE_RETRY_COOLDOWN_MS) return false;
+    // +2 loads slightly more detailed nodes for better coverage
+    if (node.keyArray[0] > viewport.targetDepth + 2) return false;
+    return this._boundsIntersectsViewport(node.boundsWgs84, viewport);
+  }
+
+  /** Coarse-to-fine, then nearest the viewport center first within a depth. */
+  private _nodeLoadPriority(node: EptCachedNode, viewport: ViewportInfo): number {
+    return nodeLoadPriority(node.keyArray[0], this._calculateNodePriority(node.boundsWgs84, viewport));
+  }
+
+  /**
+   * Loaded nodes worth keeping: those in view that still fit the point budget when every
+   * node the viewport wants is taken in load order. Deeper nodes give way to coarser ones.
+   */
+  private _loadedKeysToKeep(viewport: ViewportInfo): Set<string> {
+    const now = Date.now();
+    const candidates: BudgetCandidate[] = [];
+    for (const node of this._nodeCache.values()) {
+      const loaded = node.state === 'loaded' && node.bufferStartIndex !== undefined;
+      const wanted = loaded
+        ? this._boundsIntersectsViewport(node.boundsWgs84, viewport)
+        : node.state === 'pending' && this._viewportWantsNode(node, viewport, now);
+      if (wanted) {
+        candidates.push({
+          key: node.key,
+          pointCount: node.pointCount,
+          priority: this._nodeLoadPriority(node, viewport),
+          loaded,
+        });
+      }
+    }
+    return loadedKeysWithinBudget(candidates, this._options.pointBudget);
   }
 
   /**
@@ -812,7 +811,8 @@ export class EptStreamingLoader {
   }
 
   /**
-   * Evicts loaded nodes outside the current viewport and compacts point buffers.
+   * Evicts loaded nodes outside the current viewport, and those that no longer fit the
+   * point budget, and compacts point buffers.
    * Hierarchy metadata is kept so evicted nodes can be loaded again later.
    *
    * @param viewport - Current viewport information
@@ -823,17 +823,10 @@ export class EptStreamingLoader {
       return false;
     }
 
-    const loadedNodes = Array.from(this._nodeCache.values()).filter(
-      (node) => node.state === 'loaded' && node.bufferStartIndex !== undefined,
-    );
-    if (loadedNodes.length === 0) {
-      return true;
-    }
-
-    const keepNodes = loadedNodes
-      .filter((node) => this._boundsIntersectsViewport(node.boundsWgs84, viewport))
+    const keepNodeKeys = this._loadedKeysToKeep(viewport);
+    const keepNodes = Array.from(this._nodeCache.values())
+      .filter((node) => node.state === 'loaded' && node.bufferStartIndex !== undefined && keepNodeKeys.has(node.key))
       .sort((a, b) => a.bufferStartIndex! - b.bufferStartIndex!);
-    const keepNodeKeys = new Set(keepNodes.map((node) => node.key));
 
     let nextStart = 0;
     for (const node of keepNodes) {
@@ -870,6 +863,7 @@ export class EptStreamingLoader {
       this._emit('progress', this._getProgressEvent());
       this._scheduleLayerUpdate();
     }
+    this._fitCapacity();
 
     return true;
   }
@@ -882,6 +876,7 @@ export class EptStreamingLoader {
    * @param pointCount - Number of points to copy
    */
   private _copyNodeBufferRange(fromStart: number, toStart: number, pointCount: number): void {
+    this._markChanged(toStart);
     this._positions!.copyWithin(toStart * 3, fromStart * 3, (fromStart + pointCount) * 3);
     this._intensities!.copyWithin(toStart, fromStart, fromStart + pointCount);
     this._classifications!.copyWithin(toStart, fromStart, fromStart + pointCount);
@@ -920,16 +915,24 @@ export class EptStreamingLoader {
     if (this._destroyed || this._paused) return;
     while (
       this._loadingQueue.length > 0 &&
-      this._activeRequests < this._options.maxConcurrentRequests &&
-      this._totalLoadedPoints < this._options.pointBudget
+      this._activeFetches < this._options.maxConcurrentRequests &&
+      this._totalLoadedPoints + this._unreservedPoints < this._options.pointBudget
     ) {
-      const node = this._loadingQueue.shift()!;
+      // Left queued if it doesn't fit, so it loads once the budget allows.
+      const node = this._loadingQueue[0];
 
-      if (this._totalLoadedPoints + node.pointCount > this._options.pointBudget) {
+      // A node larger than the whole budget can never load.
+      if (node.pointCount > this._options.pointBudget) {
+        this._loadingQueue.shift();
+        continue;
+      }
+
+      if (this._totalLoadedPoints + this._unreservedPoints + node.pointCount > this._options.pointBudget) {
         this._emit('budgetreached', this._getProgressEvent());
         break;
       }
 
+      this._loadingQueue.shift();
       this._loadNode(node);
     }
   }
@@ -955,24 +958,42 @@ export class EptStreamingLoader {
 
     node.state = 'loading';
     this._activeRequests++;
-
-    // Reserve buffer space before async operations
-    const startIndex = this._totalLoadedPoints;
-    node.bufferStartIndex = startIndex;
-    const reservedPoints = node.pointCount;
-    this._totalLoadedPoints += reservedPoints;
+    this._activeFetches++;
+    this._unreservedPoints += node.pointCount;
+    let fetchSlotHeld = true;
+    let reservedPoints = 0;
+    const fetchController = new AbortController();
+    this._nodeFetchControllers.set(node, fetchController);
 
     try {
-      const dataUrl = this._getDataUrl(node.key);
+      const buffer = await this._fetchNodeData(this._getDataUrl(node.key), fetchController.signal);
 
-      if (this._metadata?.dataType === 'laszip') {
-        // Use @loaders.gl/las to load and decompress LAZ files
-        await this._loadLazNode(dataUrl, node, startIndex);
+      // The download is done, so start the next one before decoding this one. `_activeRequests`
+      // stays held until the decode has written its points, which is what keeps eviction and
+      // reset away from the buffers meanwhile.
+      this._releaseFetchSlot(node);
+      fetchSlotHeld = false;
+      this.loadQueuedNodes();
+
+      const decoded = this._metadata?.dataType === 'laszip'
+        ? await this._decodeLazNode(buffer, node)
+        : null;
+
+      // Reserve and write with no await between, so the reservation is never left unwritten
+      const startIndex = this._totalLoadedPoints;
+      this._ensureCapacity(startIndex + node.pointCount);
+      node.bufferStartIndex = startIndex;
+      reservedPoints = node.pointCount;
+      this._unreservedPoints -= reservedPoints;
+      this._totalLoadedPoints += reservedPoints;
+
+      if (decoded) {
+        this._writeLazNode(decoded, startIndex);
       } else {
-        // Binary format - load and parse directly
-        await this._loadBinaryNode(dataUrl, node, startIndex);
+        // Binary format - parse directly
+        this._decodeBinaryNode(buffer, node, startIndex);
       }
-      if (this._destroyed) return;
+      this._markChanged(startIndex);
 
       node.state = 'loaded';
       this._totalLoadedNodes++;
@@ -982,17 +1003,28 @@ export class EptStreamingLoader {
 
       this._scheduleLayerUpdate();
     } catch (error) {
-      if (this._destroyed) return;
+      // Destroyed mid-load: the buffers are gone and nothing is waiting on this node.
+      if (this._destroyed) {
+        return;
+      }
       // Release the reserved space only when no later node has reserved after
       // it: otherwise a later node could be handed an overlapping range. A gap
       // left behind is reclaimed once no request is in flight
       // (_reclaimFailedReservations).
-      if (node.bufferStartIndex !== undefined && node.bufferStartIndex + reservedPoints === this._totalLoadedPoints) {
-        this._totalLoadedPoints -= reservedPoints;
-      } else {
-        this._hasReservationGaps = true;
+      if (node.bufferStartIndex !== undefined) {
+        if (node.bufferStartIndex + reservedPoints === this._totalLoadedPoints) {
+          this._totalLoadedPoints -= reservedPoints;
+        } else {
+          this._hasReservationGaps = true;
+        }
       }
       node.bufferStartIndex = undefined;
+
+      if (fetchController.signal.aborted) {
+        // Abandoned rather than failed: it can load again, without penalty, once reselected.
+        node.state = 'pending';
+        return;
+      }
 
       // Track retry count and set cooldown timestamp
       node.retryCount = (node.retryCount || 0) + 1;
@@ -1015,6 +1047,12 @@ export class EptStreamingLoader {
         console.warn(`Failed to load EPT node ${node.key} after ${maxRetries} attempts: ${node.error}`);
       }
     } finally {
+      if (fetchSlotHeld) {
+        this._releaseFetchSlot(node);
+      }
+      if (reservedPoints === 0) {
+        this._unreservedPoints -= node.pointCount;
+      }
       this._activeRequests--;
       if (!this._destroyed) {
         this._reclaimFailedReservations();
@@ -1040,6 +1078,7 @@ export class EptStreamingLoader {
       const from = node.bufferStartIndex!;
       if (from !== next) {
         const count = node.pointCount;
+        this._markChanged(next);
         this._positions!.copyWithin(next * 3, from * 3, (from + count) * 3);
         this._intensities!.copyWithin(next, from, from + count);
         this._classifications!.copyWithin(next, from, from + count);
@@ -1058,131 +1097,101 @@ export class EptStreamingLoader {
   }
 
   /**
-   * Loads a LAZ node using @loaders.gl/las.
+   * Stops counting a node as downloading, once its bytes have arrived or its fetch has failed.
    *
-   * @param url - URL to the LAZ file
-   * @param _node - Node being loaded (unused, point count from file)
+   * @param node - Node whose download has finished
+   */
+  private _releaseFetchSlot(node: EptCachedNode): void {
+    this._activeFetches--;
+    this._nodeFetchControllers.delete(node);
+  }
+
+  /**
+   * Downloads a node's data file.
+   *
+   * @param url - URL to the data file
+   * @param signal - Aborts the download
+   * @returns The file's bytes
+   */
+  private async _fetchNodeData(url: string, signal: AbortSignal): Promise<ArrayBuffer> {
+    const response = await fetch(url, { signal });
+    if (!response.ok) {
+      throw new Error(`Failed to fetch node data: ${response.status}`);
+    }
+    return response.arrayBuffer();
+  }
+
+  /**
+   * Decodes a LAZ node, in a worker when enabled and possible.
+   *
+   * @param buffer - The LAZ file's bytes
+   * @param node - Node being loaded
+   * @returns The decoded points
+   */
+  private async _decodeLazNode(buffer: ArrayBuffer, node: EptCachedNode): Promise<PointBuffers> {
+    const decoded = await decodeLaz({
+      projection: this._needsTransform && this._transformer ? this._projection : null,
+      coordinateOrigin: this._coordinateOrigin,
+      verticalUnitFactor: this._verticalUnitFactor,
+      includeColors: this._colors !== null,
+      source: { kind: 'file', bytes: new Uint8Array(buffer) },
+      expectedPointCount: node.pointCount,
+      pointCount: node.pointCount,
+      // Until detected, ask for every extra dimension the EPT schema lists
+      extraDimensions: this._dimensionsDetected
+        ? Object.keys(this._extraAttributes)
+        : (this._metadata?.schema ?? []).map((dim) => dim.name).filter((name) => !CORE_DIMENSIONS.has(name)),
+    }, this._options.useWorkers);
+    if (this._destroyed) {
+      throw new Error(`Destroyed while decoding EPT node ${node.key}`);
+    }
+    return decoded;
+  }
+
+  /**
+   * Copies a decoded LAZ node's points into the buffers.
+   *
+   * @param decoded - The decoded points
    * @param startIndex - Starting index in buffers
    */
-  private async _loadLazNode(
-    url: string,
-    _node: EptCachedNode,
-    startIndex: number
-  ): Promise<void> {
-    // Load LAZ file using loaders.gl
-    const data = await load(url, LAZRsLoader, {
-      las: {
-        shape: 'mesh',
-        fp64: false,
-      },
-      worker: false,
-    }) as any;
-    // The buffers are released once destroy() has run.
-    if (this._destroyed) return;
-
-    // Get point data from the loaded result (loaders.gl mesh format)
-    const positionAttr = data.attributes?.POSITION || data.attributes?.positions;
-    const positions = positionAttr?.value as Float64Array | Float32Array | undefined;
-    const colorAttr = data.attributes?.COLOR_0 || data.attributes?.colors;
-    const colors = colorAttr?.value as Uint8Array | undefined;
-
-    // loaderData contains additional attributes
-    const loaderData = data.loaderData || {};
-
-    if (!positions) {
-      throw new Error('No position data in LAZ file');
-    }
-
-    const actualPointCount = positions.length / 3;
-
-    // Detect extra dimensions on first node
+  private _writeLazNode(decoded: PointBuffers, startIndex: number): void {
+    // Detect extra dimensions on first node, keeping only those the EPT schema lists
     if (!this._dimensionsDetected) {
-      const availableDims = Object.keys(data.attributes || {});
-      for (const dimName of availableDims) {
-        if (!CORE_DIMENSIONS.has(dimName) && dimName !== 'POSITION' && dimName !== 'COLOR_0' && dimName !== 'positions' && dimName !== 'colors') {
-          this._availableDimensions.add(dimName);
-          const config = DIMENSION_CONFIGS[dimName] || { arrayType: 'float32' };
-          this._extraAttributes[dimName] = createAttributeArray(
-            config.arrayType,
-            this._options.pointBudget
-          );
-        }
+      for (const dimName of Object.keys(decoded.extraAttributes)) {
+        this._availableDimensions.add(dimName);
+        const config = DIMENSION_CONFIGS[dimName] || { arrayType: 'float32' };
+        this._extraAttributes[dimName] = createAttributeArray(
+          config.arrayType,
+          this._capacity,
+        );
       }
       this._dimensionsDetected = true;
     }
 
-    // Get intensity and classification arrays if available
-    const intensityAttr = data.attributes?.intensity || loaderData.intensity;
-    const intensity = intensityAttr?.value as Uint16Array | undefined;
-    const classificationAttr = data.attributes?.classification || loaderData.classification;
-    const classification = classificationAttr?.value as Uint8Array | undefined;
-
-    // Copy point data to our buffers
-    for (let i = 0; i < actualPointCount; i++) {
-      const pointIndex = startIndex + i;
-      if (pointIndex >= this._options.pointBudget) break;
-
-      const x = positions[i * 3];
-      const y = positions[i * 3 + 1];
-      const z = positions[i * 3 + 2];
-
-      // Transform coordinates to WGS84 if needed
-      if (this._needsTransform && this._transformer) {
-        const [rawLng, rawLat] = this._transformer([x, y]);
-        // Clamp to valid WGS84 range (silently - no logging for individual points to avoid console spam)
-        const [lng, lat] = clampLatLng(rawLng, rawLat, '');
-        this._positions![pointIndex * 3] = lng - this._coordinateOrigin[0];
-        this._positions![pointIndex * 3 + 1] = lat - this._coordinateOrigin[1];
-        this._positions![pointIndex * 3 + 2] = z * this._verticalUnitFactor;
-      } else {
-        this._positions![pointIndex * 3] = x - this._coordinateOrigin[0];
-        this._positions![pointIndex * 3 + 1] = y - this._coordinateOrigin[1];
-        this._positions![pointIndex * 3 + 2] = z;
-      }
-
-      // Intensity (normalize to 0-1)
-      if (intensity) {
-        this._intensities![pointIndex] = intensity[i] / 65535;
-      }
-
-      // Classification
-      if (classification) {
-        this._classifications![pointIndex] = classification[i];
-      }
-
-      // Colors
-      if (this._colors && colors) {
-        // loaders.gl returns RGBA colors
-        const colorStride = colors.length / actualPointCount;
-        const colorOffset = i * colorStride;
-        this._colors[pointIndex * 4] = colors[colorOffset];
-        this._colors[pointIndex * 4 + 1] = colors[colorOffset + 1];
-        this._colors[pointIndex * 4 + 2] = colors[colorOffset + 2];
-        this._colors[pointIndex * 4 + 3] = 255;
-      }
-    }
+    writeDecodedPoints(decoded, startIndex, this._pointBuffers());
   }
 
   /**
-   * Loads a binary node.
+   * The buffers decoded points are copied into.
+   */
+  private _pointBuffers(): PointBuffers {
+    return {
+      positions: this._positions!,
+      intensities: this._intensities!,
+      classifications: this._classifications!,
+      colors: this._colors,
+      extraAttributes: this._extraAttributes,
+    };
+  }
+
+  /**
+   * Decodes a binary node.
    *
-   * @param url - URL to the binary file
+   * @param buffer - The binary file's bytes
    * @param node - Node being loaded
    * @param startIndex - Starting index in buffers
    */
-  private async _loadBinaryNode(
-    url: string,
-    node: EptCachedNode,
-    startIndex: number
-  ): Promise<void> {
-    const response = await fetch(url);
-    if (!response.ok) {
-      throw new Error(`Failed to fetch binary data: ${response.status}`);
-    }
-
-    const buffer = await response.arrayBuffer();
-    // The buffers are released once destroy() has run.
-    if (this._destroyed) return;
+  private _decodeBinaryNode(buffer: ArrayBuffer, node: EptCachedNode, startIndex: number): void {
     const dataView = new DataView(buffer);
 
     // Find dimension getters
@@ -1194,6 +1203,8 @@ export class EptStreamingLoader {
     const redGetter = this._hasColor ? this._parsedSchema.find(p => p.dimension.name === 'Red')?.getter : null;
     const greenGetter = this._hasColor ? this._parsedSchema.find(p => p.dimension.name === 'Green')?.getter : null;
     const blueGetter = this._hasColor ? this._parsedSchema.find(p => p.dimension.name === 'Blue')?.getter : null;
+    // EPT colors can be 8-bit or 16-bit depending on schema
+    const is16BitColor = this._parsedSchema.find(p => p.dimension.name === 'Red')?.dimension.size === 2;
 
     if (!xGetter || !yGetter || !zGetter) {
       throw new Error('Missing required X, Y, Z dimensions in EPT schema');
@@ -1208,7 +1219,7 @@ export class EptStreamingLoader {
           const config = DIMENSION_CONFIGS[dimName] || { arrayType: 'float32' };
           this._extraAttributes[dimName] = createAttributeArray(
             config.arrayType,
-            this._options.pointBudget
+            this._capacity,
           );
         }
       }
@@ -1226,7 +1237,7 @@ export class EptStreamingLoader {
 
     for (let i = 0; i < node.pointCount; i++) {
       const pointIndex = startIndex + i;
-      if (pointIndex >= this._options.pointBudget) break;
+      if (pointIndex >= this._capacity) break;
 
       const byteOffset = i * this._pointByteLength;
 
@@ -1260,11 +1271,7 @@ export class EptStreamingLoader {
 
       // Color (if available)
       if (this._colors && redGetter && greenGetter && blueGetter) {
-        // EPT colors can be 8-bit or 16-bit depending on schema
-        const redDim = this._parsedSchema.find(p => p.dimension.name === 'Red')?.dimension;
-        const is16Bit = redDim?.size === 2;
-
-        if (is16Bit) {
+        if (is16BitColor) {
           this._colors[pointIndex * 4] = redGetter(dataView, byteOffset) >> 8;
           this._colors[pointIndex * 4 + 1] = greenGetter(dataView, byteOffset) >> 8;
           this._colors[pointIndex * 4 + 2] = blueGetter(dataView, byteOffset) >> 8;
@@ -1297,7 +1304,14 @@ export class EptStreamingLoader {
       this._performLayerUpdate();
       this._pendingLayerUpdate = false;
       this._updateBatchTimeout = null;
-    }, 100);
+    }, LAYER_UPDATE_BATCH_MS);
+  }
+
+  /**
+   * Records that points from `start` on were written, for the next layer update.
+   */
+  private _markChanged(start: number): void {
+    this._changedFrom = Math.min(this._changedFrom, start);
   }
 
   /**
@@ -1306,6 +1320,8 @@ export class EptStreamingLoader {
   private _performLayerUpdate(): void {
     if (this._onPointsLoaded) {
       const data = this.getLoadedPointCloudData();
+      data.changedFrom = Math.min(this._changedFrom, data.pointCount);
+      this._changedFrom = Infinity;
       this._onPointsLoaded(data);
     }
   }
@@ -1465,6 +1481,19 @@ export class EptStreamingLoader {
   }
 
   /**
+   * Changes the point budget. Loading resumes if it grew; points already loaded past a
+   * smaller budget stay until the next {@link evictLoadedNodesOutsideViewport}.
+   *
+   * @returns True if more points are loaded or loading than the new budget allows
+   */
+  setPointBudget(pointBudget: number): boolean {
+    this._options.pointBudget = pointBudget;
+    void this.loadQueuedNodes();
+    // Loading nodes reserve their points only once decoded, so count them separately.
+    return this._totalLoadedPoints + this._unreservedPoints > pointBudget;
+  }
+
+  /**
    * Gets the current point budget.
    */
   getPointBudget(): number {
@@ -1544,11 +1573,19 @@ export class EptStreamingLoader {
   }
 
   /**
-   * Removes queued nodes that are outside the current viewport and re-sorts priorities.
+   * Removes queued nodes that are outside the current viewport, aborts downloads of any
+   * in-flight ones, and re-sorts priorities.
    *
    * @param viewport - Current viewport information
    */
   pruneQueueForViewport(viewport: ViewportInfo): void {
+    // Downloads the viewport has left would otherwise hold connections the nodes now in view need.
+    for (const [ node, controller ] of this._nodeFetchControllers) {
+      if (!this._boundsIntersectsViewport(node.boundsWgs84, viewport)) {
+        controller.abort();
+      }
+    }
+
     if (this._loadingQueue.length === 0) return;
 
     this._loadingQueue = this._loadingQueue.filter((node) =>
@@ -1556,9 +1593,7 @@ export class EptStreamingLoader {
     );
 
     for (const node of this._loadingQueue) {
-      const distPriority = this._calculateNodePriority(node.boundsWgs84, viewport);
-      const depth = node.keyArray[0];
-      node.priority = nodeLoadPriority(depth, distPriority);
+      node.priority = this._nodeLoadPriority(node, viewport);
     }
 
     this._loadingQueue.sort(compareNodePriority);
@@ -1576,6 +1611,7 @@ export class EptStreamingLoader {
 
     this._loadingQueue = [];
     this._totalLoadedPoints = 0;
+    this._markChanged(0);
     this._totalLoadedNodes = 0;
 
     for (const [, node] of this._nodeCache) {
@@ -1659,9 +1695,11 @@ export class EptStreamingLoader {
    * Destroys the streaming loader and cleans up resources.
    */
   destroy(): void {
-    // A fetch still in flight must not touch the buffers or update a layer
-    // after teardown.
-    this._destroyed = true;
+    this._abort.abort();
+    for (const controller of this._nodeFetchControllers.values()) {
+      controller.abort();
+    }
+    // A late layer update must not reach the released buffers.
     this._onPointsLoaded = undefined;
 
     if (this._updateBatchTimeout) {

@@ -5,7 +5,8 @@ import type { DeckOverlay } from '../core/DeckOverlay';
 import type { PointCloudData } from '../loaders/types';
 import type { ColormapName, ColorRangeConfig, ColorScheme, PointCloudBounds } from '../core/types';
 import type { PickedPointInfo, PointCloudLayerOptions, PointCloudStyleOverride } from './types';
-import { type ColorResult, ColorSchemeProcessor, getSchemeFilterValues } from '../colorizers/ColorScheme';
+import { type ColorResult, type ColorReuse, ColorSchemeProcessor, getSchemeFilterValues } from '../colorizers/ColorScheme';
+import { resizedArray } from '../loaders/pointBuffers';
 
 // Web Mercator ground resolution at zoom 0 (meters/pixel at the equator) for a 512px tile.
 const WEB_MERCATOR_METERS_PER_PIXEL_AT_ZOOM_0 = 78271.51696402048;
@@ -26,19 +27,66 @@ function pointSizeMeters(
 }
 
 /**
+ * Chunk size - 1 million points per layer to stay within WebGL limits
+ */
+const CHUNK_SIZE = 1000000;
+
+/**
+ * `colors` when it holds `length` to twice `length` bytes, otherwise a resized array with its
+ * first `keep` bytes. Grows by half again, so the colors of a streamed cloud aren't reallocated
+ * every update, and shrinks to `length` once oversized, so they follow a shrunk positions buffer.
+ */
+function colorsWithCapacity(colors: Uint8Array, length: number, keep: number): Uint8Array {
+  if (colors.length >= length && colors.length <= length * 2) {
+    return colors;
+  }
+  const size = colors.length < length ? Math.max(length, Math.floor(colors.length * 1.5)) : length;
+  return resizedArray(colors, size, keep);
+}
+
+/**
+ * Data of a deck.gl chunk layer. A layer rebuilt with the same object doesn't upload it again.
+ */
+interface ChunkLayerData {
+  length: number;
+  attributes: {
+    getPosition: { value: Float32Array; size: 3 };
+    getColor: { value: Uint8Array; size: 4 };
+  };
+}
+
+/**
+ * Layer data for a chunk's positions and colors.
+ */
+function createChunkLayerData(positions: Float32Array, colors: Uint8Array): ChunkLayerData {
+  return {
+    length: positions.length / 3,
+    attributes: {
+      getPosition: { value: positions, size: 3 },
+      getColor: { value: colors, size: 4 },
+    },
+  };
+}
+
+/**
  * Internal point cloud data with computed colors
  */
 interface ManagedPointCloud {
   id: string;
   data: PointCloudData;
+  /** Per-point RGBA colors. May be longer than the data, to leave room for streamed points. */
   colors: Uint8Array;
+  /** Bounds `colors` were computed with, if the color scheme has them */
+  colorBounds?: { min: number; max: number };
   coordinateOrigin: [number, number, number]; // [lng, lat, 0] center point
   /** Per-layer visibility (default: true) */
   visible: boolean;
   /** Per-layer opacity override (null means use global) */
   opacityOverride: number | null;
-  /** Number of deck.gl chunk layers currently created for this point cloud */
-  chunkCount: number;
+  /** Data of the deck.gl chunk layers currently created for this point cloud */
+  chunkData: ChunkLayerData[];
+  /** Part of the chunk layer ids, changed whenever the point buffers are reallocated */
+  layerGeneration?: number;
   /** Full range of the gradient-colored values, if the current scheme yielded one */
   dataBounds?: { min: number; max: number };
   /** Per-cloud style overrides (null means use the manager-wide options) */
@@ -101,6 +149,7 @@ export class PointCloudManager {
     id: string,
     data: PointCloudData,
     override: PointCloudStyleOverride | null,
+    reuse?: ColorReuse,
   ): ColorResult {
     const result = this._colorProcessor.getColorsWithBounds(
       data,
@@ -112,6 +161,7 @@ export class PointCloudManager {
         hiddenClassifications: this._options.hiddenClassifications,
         classificationStyles: this._options.classificationStyles,
       },
+      reuse,
     );
     const followsGlobalColors = !override || COLOR_OVERRIDE_KEYS.every((key) => override[key] === undefined);
     if (result.bounds && followsGlobalColors) {
@@ -150,10 +200,11 @@ export class PointCloudManager {
       id,
       data,
       colors: result.colors,
+      colorBounds: result.bounds,
       coordinateOrigin,
       visible: true,
       opacityOverride: null,
-      chunkCount: 0,
+      chunkData: [],
       dataBounds: result.dataBounds,
       styleOverride,
     });
@@ -179,7 +230,8 @@ export class PointCloudManager {
           coordinateOrigin: data.coordinateOrigin,
           visible: existing.visible,
           opacityOverride: existing.opacityOverride,
-          chunkCount: existing.chunkCount,
+          chunkData: existing.chunkData,
+          layerGeneration: existing.layerGeneration,
           styleOverride: existing.styleOverride,
         });
         this._createLayer(id);
@@ -188,22 +240,36 @@ export class PointCloudManager {
     }
 
     if (existing) {
-      // Recalculate colors for new data
-      const result = this._computeColors(id, data, existing.styleOverride);
+      // Points before `changedFrom` are as they were last update, so they keep their colors
+      // and, where a whole chunk of them is unchanged, their layer
+      const changedFrom = Math.min(data.changedFrom ?? 0, existing.data.pointCount);
+      // Colors follow the capacity of the positions buffer, so they only resize when it does
+      const capacity = Math.max(data.pointCount, data.positions.buffer.byteLength / 12);
+      const result = this._computeColors(id, data, existing.styleOverride, {
+        colors: colorsWithCapacity(existing.colors, capacity * 4, changedFrom * 4),
+        start: changedFrom,
+        bounds: existing.colorBounds,
+      });
+
       this._pointClouds.set(id, {
         id,
         data,
         colors: result.colors,
+        colorBounds: result.bounds,
         coordinateOrigin: data.coordinateOrigin,
         visible: existing.visible,
         opacityOverride: existing.opacityOverride,
-        chunkCount: existing.chunkCount,
+        chunkData: existing.chunkData,
+        layerGeneration: existing.layerGeneration,
         dataBounds: result.dataBounds,
         styleOverride: existing.styleOverride,
       });
 
-      // Recreate layers with new data
-      this._createLayer(id);
+      // Recolored points need their layers rebuilt too, and every layer does once the
+      // loader or the colors reallocate their buffers, so none keeps the old ones alive
+      const sameBuffers = data.positions.buffer === existing.data.positions?.buffer &&
+        result.colors.buffer === existing.colors.buffer;
+      this._createLayer(id, sameBuffers ? result.start : 0);
     } else {
       // New point cloud - use existing addPointCloud
       this.addPointCloud(id, data);
@@ -228,10 +294,7 @@ export class PointCloudManager {
   removePointCloud(id: string): void {
     const pc = this._pointClouds.get(id);
     if (pc) {
-      // Remove all chunk layers
-      for (let chunk = 0; chunk < pc.chunkCount; chunk++) {
-        this._deckOverlay.removeLayer(`pointcloud-${id}-chunk${chunk}`);
-      }
+      this._removeChunkLayers(id, 0, pc.chunkData.length);
     }
     this._pointClouds.delete(id);
     if (this._globalColorBounds.delete(id)) this._reselectBounds();
@@ -281,29 +344,36 @@ export class PointCloudManager {
     const colorRangeChanged = options.colorRange !== undefined;
     const hiddenClassificationsChanged = options.hiddenClassifications !== undefined;
     const classificationStylesChanged = options.classificationStyles !== undefined;
+    const filterChanged = options.elevationRange !== undefined || options.filterRange !== undefined;
 
     this._options = { ...this._options, ...options };
 
     // If color-related settings changed, recompute colors
-    if (
+    const recolor =
       colorSchemeChanged ||
       percentileChanged ||
       colormapChanged ||
       colorRangeChanged ||
       hiddenClassificationsChanged ||
-      classificationStylesChanged
-    ) {
+      classificationStylesChanged;
+    if (recolor) {
       // Drop bounds from the previous settings, which may yield none (e.g. no
       // point cloud has the color-by attribute)
       this._lastComputedBounds = undefined;
       for (const [id, pc] of this._pointClouds) {
         const result = this._computeColors(id, pc.data, pc.styleOverride);
-        this._pointClouds.set(id, { ...pc, colors: result.colors, dataBounds: result.dataBounds });
+        this._pointClouds.set(id, {
+          ...pc,
+          colors: result.colors,
+          colorBounds: result.bounds,
+          dataBounds: result.dataBounds,
+        });
       }
     }
 
-    // Recreate all layers with new options
-    this._updateAllLayers();
+    // Recreate all layers with new options. Other options change only layer props, so
+    // layers keep their data.
+    this._updateAllLayers(recolor || filterChanged ? 0 : Infinity);
   }
 
   /**
@@ -447,7 +517,7 @@ export class PointCloudManager {
     const pc = this._pointClouds.get(id);
     if (pc) {
       this._pointClouds.set(id, { ...pc, opacityOverride: opacity });
-      this._createLayer(id);
+      this._createLayer(id, Infinity);
     }
   }
 
@@ -476,15 +546,21 @@ export class PointCloudManager {
     const pc = this._pointClouds.get(id);
     if (!pc) return;
     const styleOverride = normalizeStyleOverride(style);
-    const colorsChanged = !sameColorOverrides(pc.styleOverride, styleOverride);
-    const result = colorsChanged ? this._computeColors(id, pc.data, styleOverride) : undefined;
+    if (sameColorOverrides(pc.styleOverride, styleOverride)) {
+      // Point size and Z offset are layer props, so the layers keep their data
+      this._pointClouds.set(id, { ...pc, styleOverride });
+      this._createLayer(id, Infinity);
+      return;
+    }
+    const result = this._computeColors(id, pc.data, styleOverride);
     this._pointClouds.set(id, {
       ...pc,
       styleOverride,
-      colors: result ? result.colors : pc.colors,
-      dataBounds: result ? result.dataBounds : pc.dataBounds,
+      colors: result.colors,
+      colorBounds: result.bounds,
+      dataBounds: result.dataBounds,
     });
-    if (colorsChanged && !this._globalColorBounds.has(id)) this._reselectBounds();
+    if (!this._globalColorBounds.has(id)) this._reselectBounds();
     this._createLayer(id);
   }
 
@@ -506,10 +582,7 @@ export class PointCloudManager {
    */
   clear(): void {
     for (const [id, pc] of this._pointClouds) {
-      // Remove all chunk layers
-      for (let chunk = 0; chunk < pc.chunkCount; chunk++) {
-        this._deckOverlay.removeLayer(`pointcloud-${id}-chunk${chunk}`);
-      }
+      this._removeChunkLayers(id, 0, pc.chunkData.length);
     }
     this._pointClouds.clear();
     this._globalColorBounds.clear();
@@ -648,10 +721,23 @@ export class PointCloudManager {
    * Chunks large point clouds into multiple layers to avoid WebGL buffer limits.
    * Uses coordinateOrigin + LNGLAT_OFFSETS to maintain Float32 precision.
    * Applies the elevation filter and color scheme range filter if set.
+   *
+   * @param id - Point cloud id
+   * @param changedFrom - First point whose data or color changed since the layers were last
+   *   created, or Infinity if none did. Chunks of points before it reuse their layer data.
+   *   A filter change must pass 0, since earlier points may then filter differently.
    */
-  private _createLayer(id: string): void {
-    const pc = this._pointClouds.get(id);
+  private _createLayer(id: string, changedFrom: number = 0): void {
+    let pc = this._pointClouds.get(id);
     if (!pc) return;
+
+    // Every chunk gets new data, so the layers move to new ids: deck.gl keeps the first layer
+    // created under an id, and its data, alive for as long as the id is in use
+    if (changedFrom === 0 && pc.chunkData.length > 0) {
+      this._removeChunkLayers(id, 0, pc.chunkData.length);
+      pc = { ...pc, chunkData: [], layerGeneration: (pc.layerGeneration ?? 0) + 1 };
+      this._pointClouds.set(id, pc);
+    }
 
     const { data, colors, coordinateOrigin, visible, opacityOverride, styleOverride } = pc;
     const elevationRange = this._options.elevationRange;
@@ -660,80 +746,107 @@ export class PointCloudManager {
     const pointSize = styleOverride?.pointSize ?? this._options.pointSize;
     const layerOpacity = opacityOverride ?? this._options.opacity;
 
-    // Remove existing chunk layers first.
-    for (let chunk = 0; chunk < pc.chunkCount; chunk++) {
-      this._deckOverlay.removeLayer(`pointcloud-${id}-chunk${chunk}`);
-    }
-
     // If layer is not visible, don't create any layers
     if (!visible) {
-      this._pointClouds.set(id, { ...pc, chunkCount: 0 });
+      this._removeChunkLayers(id, 0, pc.chunkData.length);
+      this._pointClouds.set(id, { ...pc, chunkData: [] });
       return;
     }
 
     // Build filtered indices list. Schemes without a continuous domain have
-    // no filter values, so the range filter passes every point.
+    // no filter values, so the range filter passes every point. When no
+    // filter is active the list is left null rather than built as the
+    // identity, since layers are rebuilt often and filtering is the rare case.
     // The range is in the manager-wide scheme's units, so per-cloud schemes are ignored.
     const filterValues = filterRange ? getSchemeFilterValues(data, this._options.colorScheme) : undefined;
-    const filteredIndices: number[] = [];
+    const rangeFilterActive = filterRange !== null && filterValues !== undefined;
+    let filteredIndices: number[] | null = null;
 
-    for (let i = 0; i < data.pointCount; i++) {
-      const elevation = data.positions[i * 3 + 2];
-      if (elevationRange !== null &&
-          (elevation < elevationRange[0] || elevation > elevationRange[1])) {
-        continue;
+    if (elevationRange !== null || rangeFilterActive) {
+      filteredIndices = [];
+      for (let i = 0; i < data.pointCount; i++) {
+        const elevation = data.positions[i * 3 + 2];
+        if (elevationRange !== null &&
+            (elevation < elevationRange[0] || elevation > elevationRange[1])) {
+          continue;
+        }
+        if (rangeFilterActive &&
+            (filterValues[i] < filterRange[0] || filterValues[i] > filterRange[1])) {
+          continue;
+        }
+        filteredIndices.push(i);
       }
-      if (filterRange !== null && filterValues &&
-          (filterValues[i] < filterRange[0] || filterValues[i] > filterRange[1])) {
-        continue;
-      }
-      filteredIndices.push(i);
     }
+    const visibleCount = filteredIndices?.length ?? data.pointCount;
 
     // If no points pass the filter, don't create any layers
-    if (filteredIndices.length === 0) {
-      this._pointClouds.set(id, { ...pc, chunkCount: 0 });
+    if (visibleCount === 0) {
+      this._removeChunkLayers(id, 0, pc.chunkData.length);
+      this._pointClouds.set(id, { ...pc, chunkData: [] });
       return;
     }
 
-    // Chunk size - 1 million points per layer to stay within WebGL limits
-    const CHUNK_SIZE = 1000000;
-    const numChunks = Math.ceil(filteredIndices.length / CHUNK_SIZE);
+    const numChunks = Math.ceil(visibleCount / CHUNK_SIZE);
+    // The Z offset is applied through the origin, so unfiltered chunks can render straight
+    // from the point cloud's arrays rather than copies of them
+    const layerOrigin: [number, number, number] = [
+      coordinateOrigin[0],
+      coordinateOrigin[1],
+      (coordinateOrigin[2] ?? 0) + zOffset,
+    ];
 
+    const chunkData: ChunkLayerData[] = [];
     for (let chunk = 0; chunk < numChunks; chunk++) {
       const chunkStart = chunk * CHUNK_SIZE;
-      const chunkEnd = Math.min(chunkStart + CHUNK_SIZE, filteredIndices.length);
+      const chunkEnd = Math.min(chunkStart + CHUNK_SIZE, visibleCount);
       const chunkSize = chunkEnd - chunkStart;
 
-      const chunkPositions = new Float32Array(chunkSize * 3);
-      const chunkColors = new Uint8Array(chunkSize * 4);
-      const originalIndices: number[] = [];
+      // Maps an index within this chunk back to the point's index in data.
+      const toSourceIndex = (chunkIndex: number): number =>
+        filteredIndices != null ? filteredIndices[chunkStart + chunkIndex] : chunkStart + chunkIndex;
 
-      for (let i = 0; i < chunkSize; i++) {
-        const srcIdx = filteredIndices[chunkStart + i];
-        originalIndices.push(srcIdx);
+      // Unchanged since its layer was created, and that layer ends where this chunk does: reuse
+      // its data, so deck.gl doesn't upload it again. Under an unchanged filter, points before
+      // `changedFrom` filter as they did, so filtered chunks of them hold the same points.
+      const previous = pc.chunkData[chunk];
+      let layerData: ChunkLayerData;
+      if (toSourceIndex(chunkSize - 1) < changedFrom && previous?.length === chunkSize) {
+        layerData = previous;
+      } else if (filteredIndices == null) {
+        layerData = createChunkLayerData(
+          data.positions.subarray(chunkStart * 3, chunkEnd * 3),
+          colors.subarray(chunkStart * 4, chunkEnd * 4)
+        );
+      } else {
+        const chunkPositions = new Float32Array(chunkSize * 3);
+        const chunkColors = new Uint8Array(chunkSize * 4);
+        for (let i = 0; i < chunkSize; i++) {
+          const srcIdx = toSourceIndex(i);
 
-        chunkPositions[i * 3] = data.positions[srcIdx * 3];
-        chunkPositions[i * 3 + 1] = data.positions[srcIdx * 3 + 1];
-        // Apply Z offset to elevation
-        chunkPositions[i * 3 + 2] = data.positions[srcIdx * 3 + 2] + zOffset;
+          chunkPositions[i * 3] = data.positions[srcIdx * 3];
+          chunkPositions[i * 3 + 1] = data.positions[srcIdx * 3 + 1];
+          chunkPositions[i * 3 + 2] = data.positions[srcIdx * 3 + 2];
 
-        chunkColors[i * 4] = colors[srcIdx * 4];
-        chunkColors[i * 4 + 1] = colors[srcIdx * 4 + 1];
-        chunkColors[i * 4 + 2] = colors[srcIdx * 4 + 2];
-        chunkColors[i * 4 + 3] = colors[srcIdx * 4 + 3];
+          chunkColors[i * 4] = colors[srcIdx * 4];
+          chunkColors[i * 4 + 1] = colors[srcIdx * 4 + 1];
+          chunkColors[i * 4 + 2] = colors[srcIdx * 4 + 2];
+          chunkColors[i * 4 + 3] = colors[srcIdx * 4 + 3];
+        }
+        layerData = createChunkLayerData(chunkPositions, chunkColors);
       }
+      chunkData.push(layerData);
+      const chunkPositions = layerData.attributes.getPosition.value;
 
       // Describes the picked point of this chunk, or null for a miss.
       const pickedPoint = (info: PickingInfo): PickedPointInfo | null => {
-        if (info.index >= 0 && info.picked && info.index < originalIndices.length) {
-          const originalIndex = originalIndices[info.index];
+        if (info.index >= 0 && info.picked && info.index < chunkSize) {
+          const originalIndex = toSourceIndex(info.index);
           const pointInfo: PickedPointInfo = {
             pointCloudId: id,
             index: originalIndex,
             longitude: coordinateOrigin[0] + chunkPositions[info.index * 3],
             latitude: coordinateOrigin[1] + chunkPositions[info.index * 3 + 1],
-            elevation: chunkPositions[info.index * 3 + 2],
+            elevation: chunkPositions[info.index * 3 + 2] + zOffset,
             x: info.x,
             y: info.y,
           };
@@ -781,19 +894,13 @@ export class PointCloudManager {
       // Create a unique data fingerprint to force deck.gl to update
       const elevationKey = elevationRange ? `${elevationRange[0]}-${elevationRange[1]}` : 'none';
       const filterKey = filterRange ? `${filterRange[0]}-${filterRange[1]}` : 'none';
-      const zOffsetKey = zOffset;
 
+      const layerId = this._layerId(id, chunk);
       const layer = new PointCloudLayer({
-        id: `pointcloud-${id}-chunk${chunk}`,
+        id: layerId,
         coordinateSystem: COORDINATE_SYSTEM.LNGLAT_OFFSETS,
-        coordinateOrigin: coordinateOrigin,
-        data: {
-          length: chunkSize,
-          attributes: {
-            getPosition: { value: chunkPositions, size: 3 },
-            getColor: { value: chunkColors, size: 4 },
-          },
-        },
+        coordinateOrigin: layerOrigin,
+        data: layerData,
         ...this._getPointSizeProps(pointSize, coordinateOrigin[1]),
         opacity: layerOpacity,
         getNormal: [0, 0, 1],
@@ -804,15 +911,33 @@ export class PointCloudManager {
         highlightColor: [255, 255, 0, 200],
         // Force update when these values change
         updateTriggers: {
-          getPosition: [elevationKey, filterKey, zOffsetKey, chunkSize],
-          getColor: [elevationKey, filterKey, chunkSize, colors],
+          getPosition: [elevationKey, filterKey, chunkSize],
+          getColor: [elevationKey, filterKey, chunkSize],
         },
       });
 
-      this._deckOverlay.addLayer(`pointcloud-${id}-chunk${chunk}`, layer);
+      this._deckOverlay.addLayer(layerId, layer);
     }
 
-    this._pointClouds.set(id, { ...pc, chunkCount: numChunks });
+    this._removeChunkLayers(id, numChunks, pc.chunkData.length);
+    this._pointClouds.set(id, { ...pc, chunkData });
+  }
+
+  /**
+   * Removes a point cloud's chunk layers `from` to `to`, exclusive.
+   */
+  private _removeChunkLayers(id: string, from: number, to: number): void {
+    for (let chunk = from; chunk < to; chunk++) {
+      this._deckOverlay.removeLayer(this._layerId(id, chunk));
+    }
+  }
+
+  /**
+   * Gets the deck.gl layer id of a point cloud's chunk.
+   */
+  private _layerId(id: string, chunk: number): string {
+    const generation = this._pointClouds.get(id)?.layerGeneration ?? 0;
+    return generation === 0 ? `pointcloud-${id}-chunk${chunk}` : `pointcloud-${id}-g${generation}-chunk${chunk}`;
   }
 
   /**
@@ -834,10 +959,12 @@ export class PointCloudManager {
 
   /**
    * Updates all layers with current options.
+   *
+   * @param changedFrom - First point whose data or color changed, or Infinity if none did
    */
-  private _updateAllLayers(): void {
+  private _updateAllLayers(changedFrom: number = 0): void {
     for (const id of this._pointClouds.keys()) {
-      this._createLayer(id);
+      this._createLayer(id, changedFrom);
     }
   }
 }

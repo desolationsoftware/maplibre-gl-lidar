@@ -1,24 +1,13 @@
-import { Copc, Hierarchy, Getter } from 'copc';
 import type { Copc as CopcType } from 'copc';
-import type { LazPerf } from 'laz-perf';
-import { getLazPerf } from './laz-perf';
+import { Copc, Getter, Hierarchy } from 'copc';
 import proj4 from 'proj4';
-
-// Register common projected coordinate systems that might not have WKT in files
-// EPSG:2180 - ETRS89 / Poland CS92 (commonly used in Poland)
-proj4.defs('EPSG:2180', '+proj=tmerc +lat_0=0 +lon_0=19 +k=0.9993 +x_0=500000 +y_0=-5300000 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs +type=crs');
-import type {
-  NodeKey,
-  CachedNode,
-  StreamingLoaderOptions,
-  ViewportInfo,
-  StreamingProgressEvent,
-  StreamingLoaderEvent,
-  StreamingLoaderEventHandler,
-} from './streaming-types';
-import type { PointCloudData, ExtraPointAttributes, AttributeArray, PointNodeRange } from './types';
+import type { CachedNode, NodeKey, StreamingLoaderEvent, StreamingLoaderEventHandler, StreamingLoaderOptions, StreamingProgressEvent, ViewportInfo } from './streaming-types';
+import type { AttributeArray, ExtraPointAttributes, PointCloudData, PointNodeRange } from './types';
 import type { PointCloudBounds } from '../core/types';
-import { compareNodePriority, nodeLoadPriority } from '../utils/helpers';
+import { type BudgetCandidate, clampLatLng, compareNodePriority, loadedKeysWithinBudget, nodeLoadPriority, VIEWPORT_BUFFER_FACTOR } from '../utils/helpers';
+import { fittedCapacity, grownCapacity, initialCapacity, resizedArray } from './pointBuffers';
+import { createAttributeArray, DIMENSION_CONFIGS, type PointBuffers, writeDecodedPoints } from './lazDecode';
+import { decodeLaz } from './lazDecodePool';
 
 /**
  * Source type for streaming loader - can be URL, File, or ArrayBuffer
@@ -37,71 +26,6 @@ function createBufferGetter(buffer: ArrayBuffer): Getter {
     return new Uint8Array(uint8.subarray(begin, end));
   };
 }
-
-/**
- * Configuration for attribute storage types
- */
-interface AttributeConfig {
-  arrayType: 'float64' | 'float32' | 'uint32' | 'uint16' | 'uint8' | 'int32' | 'int16' | 'int8';
-}
-
-/**
- * Known LAS dimension configurations
- */
-const DIMENSION_CONFIGS: Record<string, AttributeConfig> = {
-  'GpsTime': { arrayType: 'float64' },
-  'ReturnNumber': { arrayType: 'uint8' },
-  'NumberOfReturns': { arrayType: 'uint8' },
-  'ScanDirectionFlag': { arrayType: 'uint8' },
-  'EdgeOfFlightLine': { arrayType: 'uint8' },
-  'ScanAngleRank': { arrayType: 'int8' },
-  'ScanAngle': { arrayType: 'float32' },
-  'UserData': { arrayType: 'uint8' },
-  'PointSourceId': { arrayType: 'uint16' },
-  'ScannerChannel': { arrayType: 'uint8' },
-  'Synthetic': { arrayType: 'uint8' },
-  'KeyPoint': { arrayType: 'uint8' },
-  'Withheld': { arrayType: 'uint8' },
-  'Overlap': { arrayType: 'uint8' },
-  'ClassFlags': { arrayType: 'uint8' },
-  'Nir': { arrayType: 'uint16' },
-  'NearInfrared': { arrayType: 'uint16' },
-};
-
-/**
- * Core dimensions that are handled separately
- */
-const CORE_DIMENSIONS = new Set([
-  'X', 'Y', 'Z',
-  'Intensity',
-  'Classification',
-  'Red', 'Green', 'Blue',
-]);
-
-/**
- * Creates a typed array of the appropriate type
- */
-function createAttributeArray(type: AttributeConfig['arrayType'], length: number): AttributeArray {
-  switch (type) {
-    case 'float64': return new Float64Array(length);
-    case 'float32': return new Float32Array(length);
-    case 'uint32': return new Uint32Array(length);
-    case 'uint16': return new Uint16Array(length);
-    case 'uint8': return new Uint8Array(length);
-    case 'int32': return new Int32Array(length);
-    case 'int16': return new Int16Array(length);
-    case 'int8': return new Int8Array(length);
-    default: return new Float32Array(length);
-  }
-}
-
-/**
- * Prevents 8bit double cast
- */
-function toUint8Color(value: number): number {
-  return value > 255 ? value >> 8 : value;
-}
-
 
 /**
  * Extracts the PROJCS section from a WKT string (handles COMPD_CS)
@@ -160,47 +84,6 @@ function getVerticalUnitConversionFactor(wkt: string): number {
 }
 
 /**
- * Clamps latitude and longitude values to valid WGS84 ranges.
- * Latitude is clamped to [-90, 90] and longitude to [-180, 180].
- * Logs a warning if clamping occurs.
- *
- * @param lng - Longitude value
- * @param lat - Latitude value
- * @param context - Context string for logging (e.g., "header bounds", "node bounds")
- * @returns Clamped [lng, lat] tuple
- */
-function clampLatLng(lng: number, lat: number, context: string = ''): [number, number] {
-  let clampedLng = lng;
-  let clampedLat = lat;
-  let wasClamped = false;
-
-  if (lat > 90) {
-    clampedLat = 90;
-    wasClamped = true;
-  } else if (lat < -90) {
-    clampedLat = -90;
-    wasClamped = true;
-  }
-
-  if (lng > 180) {
-    clampedLng = 180;
-    wasClamped = true;
-  } else if (lng < -180) {
-    clampedLng = -180;
-    wasClamped = true;
-  }
-
-  if (wasClamped) {
-    console.warn(
-      `COPC: Clamped transformed coordinates to valid WGS84 range${context ? ` (${context})` : ''}:`,
-      `[${lng.toFixed(6)}, ${lat.toFixed(6)}] -> [${clampedLng.toFixed(6)}, ${clampedLat.toFixed(6)}]`
-    );
-  }
-
-  return [clampedLng, clampedLat];
-}
-
-/**
  * Default options for streaming loader
  */
 const DEFAULT_OPTIONS: Required<StreamingLoaderOptions> = {
@@ -210,6 +93,7 @@ const DEFAULT_OPTIONS: Required<StreamingLoaderOptions> = {
   minDetailZoom: 10,
   maxOctreeDepth: 20,
   maxSubtreesPerViewport: 60, // Not used by COPC, but required by interface
+  useWorkers: false,
 };
 
 /**
@@ -221,7 +105,6 @@ export class CopcStreamingLoader {
   private _originalSource: StreamingSource;
   private _source: string | Getter | null = null; // URL string or Getter for buffer
   private _copc: CopcType | null = null;
-  private _lazPerf: LazPerf | null = null;
   private _options: Required<StreamingLoaderOptions>;
 
   // Hierarchy cache - loaded on-demand per page
@@ -232,7 +115,9 @@ export class CopcStreamingLoader {
   // Node cache - tracks all known nodes and their state
   private _nodeCache: Map<string, CachedNode> = new Map();
 
-  // Point data buffers - pre-allocated for point budget
+  // Point data buffers
+  /** Points the buffers have room for. Grows as points load and shrinks on eviction. */
+  private _capacity: number = 0;
   private _positions: Float32Array | null = null;
   private _colors: Uint8Array | null = null;
   private _intensities: Float32Array | null = null;
@@ -244,6 +129,13 @@ export class CopcStreamingLoader {
   // Loading state
   private _loadingQueue: CachedNode[] = [];
   private _activeRequests: number = 0;
+  /**
+   * Points of the nodes still downloading or decoding. They count against the point budget,
+   * but their buffer space is only reserved once decoded and written in the same task, so a
+   * failed load never leaves a hole beneath later nodes, and no reserved range is drawn
+   * before it is written.
+   */
+  private _unreservedPoints: number = 0;
   private _paused = false;
   /** Nodes kept by {@link loadRegion}: never evicted or reset. */
   private _pinnedKeys: Set<string> = new Set();
@@ -255,6 +147,8 @@ export class CopcStreamingLoader {
 
   // Coordinate transformation
   private _transformer: ((coord: [number, number]) => [number, number]) | null = null;
+  /** proj4 definition `_transformer` was built from, for decode workers to build their own. */
+  private _projection: string | null = null;
   private _verticalUnitFactor: number = 1.0;
   private _needsTransform: boolean = false;
 
@@ -274,6 +168,8 @@ export class CopcStreamingLoader {
 
   // Batched layer update
   private _pendingLayerUpdate: boolean = false;
+  /** First point written since the last layer update, so the layer only rebuilds what changed */
+  private _changedFrom: number = 0;
   private _updateBatchTimeout: ReturnType<typeof setTimeout> | null = null;
   private _onPointsLoaded?: (data: PointCloudData) => void;
   // Set by destroy(); in-flight node loads check it after every await.
@@ -302,9 +198,6 @@ export class CopcStreamingLoader {
     hasRGB: boolean;
     spacing: number;
   }> {
-    // Initialize LazPerf for decompression
-    this._lazPerf = await getLazPerf();
-
     // Setup source - URL string or Getter for local files
     if (typeof this._originalSource === 'string') {
       // URL source
@@ -353,6 +246,7 @@ export class CopcStreamingLoader {
         const projConverter = proj4(wktToUse, 'EPSG:4326');
         this._transformer = (coord: [number, number]) =>
           projConverter.forward(coord) as [number, number];
+        this._projection = wktToUse;
         this._needsTransform = true;
         this._verticalUnitFactor = getVerticalUnitConversionFactor(this._copc.wkt);
       } catch (e) {
@@ -380,6 +274,7 @@ export class CopcStreamingLoader {
           const projConverter = proj4(detectedEPSG, 'EPSG:4326');
           this._transformer = (coord: [number, number]) =>
             projConverter.forward(coord) as [number, number];
+          this._projection = detectedEPSG;
           this._needsTransform = true;
         } catch (e) {
           console.warn(`Failed to setup coordinate transformation from ${detectedEPSG}:`, e);
@@ -441,7 +336,6 @@ export class CopcStreamingLoader {
       this._spacingInMeters = this._spacing;
     }
 
-    // Pre-allocate buffers for point budget
     this._allocateBuffers();
 
     this._isInitialized = true;
@@ -455,15 +349,52 @@ export class CopcStreamingLoader {
   }
 
   /**
-   * Pre-allocates buffers for the point budget.
+   * Allocates the buffers at their starting capacity; they grow as points load.
    */
   private _allocateBuffers(): void {
-    const budget = this._options.pointBudget;
-    this._positions = new Float32Array(budget * 3);
-    this._intensities = new Float32Array(budget);
-    this._classifications = new Uint8Array(budget);
+    const capacity = initialCapacity(this._options.pointBudget);
+    this._positions = new Float32Array(capacity * 3);
+    this._intensities = new Float32Array(capacity);
+    this._classifications = new Uint8Array(capacity);
     if (this._hasColor) {
-      this._colors = new Uint8Array(budget * 4);
+      this._colors = new Uint8Array(capacity * 4);
+    }
+    this._capacity = capacity;
+  }
+
+  /**
+   * Reallocates the buffers to hold `capacity` points, keeping every reserved point. Only
+   * safe between writes: loads look the buffers up when they copy points in.
+   */
+  private _resizeBuffers(capacity: number): void {
+    const keep = this._totalLoadedPoints;
+    this._positions = resizedArray(this._positions!, capacity * 3, keep * 3);
+    this._intensities = resizedArray(this._intensities!, capacity, keep);
+    this._classifications = resizedArray(this._classifications!, capacity, keep);
+    if (this._colors) {
+      this._colors = resizedArray(this._colors, capacity * 4, keep * 4);
+    }
+    for (const [name, arr] of Object.entries(this._extraAttributes)) {
+      this._extraAttributes[name] = resizedArray(arr, capacity, keep);
+    }
+    this._capacity = capacity;
+  }
+
+  /** Grows the buffers, if needed, to hold `needed` points. */
+  private _ensureCapacity(needed: number): void {
+    const capacity = grownCapacity(this._capacity, needed, this._options.pointBudget);
+    if (capacity !== this._capacity) {
+      this._resizeBuffers(capacity);
+    }
+  }
+
+  /** Shrinks the buffers once they are oversized for the loaded points or the budget. */
+  private _fitCapacity(): void {
+    const capacity = fittedCapacity(this._capacity, this._totalLoadedPoints, this._options.pointBudget);
+    if (capacity !== this._capacity) {
+      this._resizeBuffers(capacity);
+      // The layer holds views of the old buffers until it's updated.
+      this._scheduleLayerUpdate();
     }
   }
 
@@ -561,14 +492,14 @@ export class CopcStreamingLoader {
   ): boolean {
     const [west, south, east, north] = viewport.bounds;
 
-    // Add 20% buffer around viewport to catch edge/corner nodes
+    // Add a buffer around viewport to catch edge/corner nodes
     // This helps with:
     // 1. Tilted views where getBounds() underestimates visible area
     // 2. Nodes at the edge that might be partially visible
     const width = east - west;
     const height = north - south;
-    const bufferX = width * 0.2;
-    const bufferY = height * 0.2;
+    const bufferX = width * VIEWPORT_BUFFER_FACTOR;
+    const bufferY = height * VIEWPORT_BUFFER_FACTOR;
 
     const bufferedWest = west - bufferX;
     const bufferedEast = east + bufferX;
@@ -676,26 +607,16 @@ export class CopcStreamingLoader {
     await this._ensureHierarchyLoaded('0-0-0-0');
 
     const nodesToLoad: CachedNode[] = [];
-    const targetDepth = viewport.targetDepth;
 
     // Load ALL nodes that intersect viewport, from depth 0 up to targetDepth + 1
     // This ensures parent nodes provide coverage where child nodes don't exist
     for (const [, node] of this._nodeCache) {
-      const depth = node.keyArray[0];
-
-      // Skip nodes deeper than we need
-      if (depth > targetDepth + 1) continue;
-
-      // Check viewport intersection
-      if (!this._boundsIntersectsViewport(node.boundsWgs84, viewport)) {
-        continue;
-      }
+      if (!this._viewportWantsNode(node, viewport)) continue;
 
       // Add to load list if not already loaded/loading
       if (node.state !== 'loaded' && node.state !== 'loading') {
         // Coarse-to-fine, then nearest-first within a depth
-        const distPriority = this._calculateNodePriority(node.boundsWgs84, viewport);
-        node.priority = nodeLoadPriority(depth, distPriority);
+        node.priority = this._nodeLoadPriority(node, viewport);
         nodesToLoad.push(node);
       }
     }
@@ -704,6 +625,60 @@ export class CopcStreamingLoader {
     nodesToLoad.sort(compareNodePriority);
 
     return nodesToLoad;
+  }
+
+  /** Whether a node intersects the viewport and is no deeper than the viewport needs. */
+  private _viewportWantsNode(node: CachedNode, viewport: ViewportInfo): boolean {
+    return node.keyArray[0] <= viewport.targetDepth + 1 &&
+      this._boundsIntersectsViewport(node.boundsWgs84, viewport);
+  }
+
+  /** Coarse-to-fine, then nearest the viewport center first within a depth. */
+  private _nodeLoadPriority(node: CachedNode, viewport: ViewportInfo): number {
+    return nodeLoadPriority(node.keyArray[0], this._calculateNodePriority(node.boundsWgs84, viewport));
+  }
+
+  /**
+   * Loaded nodes worth keeping: pinned ones, then those in view that still fit the rest of
+   * the point budget when every node the viewport wants is taken in load order. Deeper
+   * nodes give way to coarser ones.
+   */
+  private _loadedKeysToKeep(viewport: ViewportInfo): Set<string> {
+    const candidates: BudgetCandidate[] = [];
+    for (const node of this._nodeCache.values()) {
+      const loaded = node.state === 'loaded' && node.bufferStartIndex !== undefined;
+      if (this._pinnedKeys.has(node.key)) {
+        continue;
+      }
+      const wanted = loaded
+        ? this._boundsIntersectsViewport(node.boundsWgs84, viewport)
+        : node.state === 'pending' && this._viewportWantsNode(node, viewport);
+      if (wanted) {
+        candidates.push({
+          key: node.key,
+          pointCount: node.pointCount,
+          priority: this._nodeLoadPriority(node, viewport),
+          loaded,
+        });
+      }
+    }
+    const keep = loadedKeysWithinBudget(candidates, this._options.pointBudget - this._pinnedLoadedPoints());
+    for (const key of this._pinnedKeys) {
+      keep.add(key);
+    }
+    return keep;
+  }
+
+  /** Points of the loaded nodes {@link loadRegion} pinned. */
+  private _pinnedLoadedPoints(): number {
+    let points = 0;
+    for (const key of this._pinnedKeys) {
+      const node = this._nodeCache.get(key);
+      if (node?.state === 'loaded' && node.bufferStartIndex !== undefined) {
+        points += node.pointCount;
+      }
+    }
+    return points;
   }
 
   /**
@@ -747,18 +722,28 @@ export class CopcStreamingLoader {
     // A region load has sized its request against the free buffer space;
     // viewport nodes wait until it finishes.
     if (this._destroyed || this._paused || this._regionLoading) return;
+    // Eviction plans with this budget too, so a node too big for it can't block the queue.
+    const unpinnedBudget = this._options.pointBudget - this._pinnedLoadedPoints();
     while (
       this._loadingQueue.length > 0 &&
       this._activeRequests < this._options.maxConcurrentRequests &&
-      this._totalLoadedPoints < this._options.pointBudget
+      this._totalLoadedPoints + this._unreservedPoints < this._options.pointBudget
     ) {
-      const node = this._loadingQueue.shift()!;
+      // Left queued if it doesn't fit, so it loads once the budget allows.
+      const node = this._loadingQueue[0];
+
+      // A node larger than what pinned nodes leave of the budget can't load while they're pinned.
+      if (node.pointCount > unpinnedBudget) {
+        this._loadingQueue.shift();
+        continue;
+      }
 
       // Check if loading this node would exceed budget
-      if (this._totalLoadedPoints + node.pointCount > this._options.pointBudget) {
+      if (this._totalLoadedPoints + this._unreservedPoints + node.pointCount > this._options.pointBudget) {
         this._emit('budgetreached', this._getProgressEvent());
         break;
       }
+      this._loadingQueue.shift();
 
       // Start loading node (don't await, let multiple load in parallel)
       this._loadNode(node);
@@ -778,16 +763,15 @@ export class CopcStreamingLoader {
     );
 
     for (const node of this._loadingQueue) {
-      const distPriority = this._calculateNodePriority(node.boundsWgs84, viewport);
-      const depth = node.keyArray[0];
-      node.priority = nodeLoadPriority(depth, distPriority);
+      node.priority = this._nodeLoadPriority(node, viewport);
     }
 
     this._loadingQueue.sort(compareNodePriority);
   }
 
   /**
-   * Evicts loaded nodes outside the current viewport and compacts point buffers.
+   * Evicts loaded nodes outside the current viewport, and those that no longer fit the
+   * point budget, and compacts point buffers. Pinned nodes are always kept.
    * Hierarchy metadata is kept so evicted nodes can be loaded again later.
    *
    * @param viewport - Current viewport information
@@ -798,21 +782,7 @@ export class CopcStreamingLoader {
     if (this._paused) return false;
     if (this._activeRequests > 0 || this._regionLoading) return false;
 
-    const loadedNodes = Array.from(this._nodeCache.values())
-      .filter((node) => node.state === 'loaded' && node.bufferStartIndex !== undefined);
-    if (loadedNodes.length === 0) return true;
-
-    return this._compactKeeping(
-      new Set(
-        loadedNodes
-          .filter(
-            (node) =>
-              this._pinnedKeys.has(node.key) ||
-              this._boundsIntersectsViewport(node.boundsWgs84, viewport)
-          )
-          .map((node) => node.key)
-      )
-    );
+    return this._compactKeeping(this._loadedKeysToKeep(viewport));
   }
 
   /**
@@ -861,6 +831,7 @@ export class CopcStreamingLoader {
       this._emit('progress', this._getProgressEvent());
       this._scheduleLayerUpdate();
     }
+    this._fitCapacity();
 
     return true;
   }
@@ -876,6 +847,7 @@ export class CopcStreamingLoader {
 
     this._loadingQueue = [];
     this._totalLoadedPoints = 0;
+    this._markChanged(0);
     this._totalLoadedNodes = 0;
 
     for (const node of this._nodeCache.values()) {
@@ -1010,6 +982,7 @@ export class CopcStreamingLoader {
    * @param pointCount - Number of points to copy
    */
   private _copyNodeBufferRange(fromStart: number, toStart: number, pointCount: number): void {
+    this._markChanged(toStart);
     this._positions!.copyWithin(toStart * 3, fromStart * 3, (fromStart + pointCount) * 3);
     this._intensities!.copyWithin(toStart, fromStart, fromStart + pointCount);
     this._classifications!.copyWithin(toStart, fromStart, fromStart + pointCount);
@@ -1033,12 +1006,8 @@ export class CopcStreamingLoader {
 
     node.state = 'loading';
     this._activeRequests++;
-
-    // IMPORTANT: Reserve buffer space BEFORE async operations to prevent race conditions
-    // When multiple nodes load concurrently, each must have its own unique buffer region
-    const startIndex = this._totalLoadedPoints;
-    node.bufferStartIndex = startIndex;
-    this._totalLoadedPoints += node.pointCount; // Reserve space immediately
+    this._unreservedPoints += node.pointCount;
+    let startIndex: number | undefined;
 
     try {
       const hierarchyNode: Hierarchy.Node = {
@@ -1047,33 +1016,48 @@ export class CopcStreamingLoader {
         pointDataLength: node.pointDataLength,
       };
 
-      const view = await Copc.loadPointDataView(
-        this._source!,
-        this._copc!,
-        hierarchyNode,
-        { lazPerf: this._lazPerf! }
-      );
-      // The buffers are released once destroy() has run.
+      const compressed = await Copc.loadCompressedPointDataBuffer(this._source!, hierarchyNode);
+      // Don't decode for a destroyed loader
       if (this._destroyed) return;
+      const { header, eb } = this._copc!;
+      const decoded = await decodeLaz({
+        coordinateOrigin: this._coordinateOrigin,
+        projection: this._needsTransform && this._transformer ? this._projection : null,
+        verticalUnitFactor: this._verticalUnitFactor,
+        includeColors: this._colors !== null,
+        source: { kind: 'chunk', bytes: compressed, header, eb },
+        expectedPointCount: node.pointCount,
+        pointCount: node.pointCount,
+        // Until detected, ask for every extra dimension
+        extraDimensions: this._dimensionsDetected ? Object.keys(this._extraAttributes) : null,
+      }, this._options.useWorkers);
+      if (!this._positions) {
+        // Destroyed while decoding: the buffers are gone
+        return;
+      }
+
+      // Reserve and write with no await between, so the reservation is never left unwritten
+      startIndex = this._totalLoadedPoints;
+      this._ensureCapacity(startIndex + node.pointCount);
+      node.bufferStartIndex = startIndex;
+      this._unreservedPoints -= node.pointCount;
+      this._totalLoadedPoints += node.pointCount;
 
       // Detect dimensions on first node
       if (!this._dimensionsDetected) {
-        const allDimensions = Object.keys(view.dimensions || {});
-        for (const dimName of allDimensions) {
-          if (!CORE_DIMENSIONS.has(dimName)) {
-            this._availableDimensions.add(dimName);
-            const config = DIMENSION_CONFIGS[dimName] || { arrayType: 'float32' };
-            this._extraAttributes[dimName] = createAttributeArray(
-              config.arrayType,
-              this._options.pointBudget
-            );
-          }
+        for (const dimName of Object.keys(decoded.extraAttributes)) {
+          this._availableDimensions.add(dimName);
+          const config = DIMENSION_CONFIGS[dimName] || { arrayType: 'float32' };
+          this._extraAttributes[dimName] = createAttributeArray(
+            config.arrayType,
+            this._capacity
+          );
         }
         this._dimensionsDetected = true;
       }
 
-      // Extract point data into buffers (using pre-reserved startIndex)
-      await this._extractPointData(view, node, startIndex);
+      writeDecodedPoints(decoded, startIndex, this._pointBuffers());
+      this._markChanged(startIndex);
 
       node.state = 'loaded';
       this._totalLoadedNodes++;
@@ -1089,13 +1073,16 @@ export class CopcStreamingLoader {
       node.error = error instanceof Error ? error.message : String(error);
       // Give back the reserved space when it is the last reservation; any
       // other is reclaimed by the next compaction, which drops failed nodes.
-      if (startIndex + node.pointCount === this._totalLoadedPoints) {
+      if (startIndex !== undefined && startIndex + node.pointCount === this._totalLoadedPoints) {
         this._totalLoadedPoints = startIndex;
       }
       node.bufferStartIndex = undefined;
       console.warn(`Failed to load node ${node.key}:`, error);
       this._emit('error', error as Error);
     } finally {
+      if (startIndex === undefined) {
+        this._unreservedPoints -= node.pointCount;
+      }
       this._activeRequests--;
       // Continue loading more nodes
       if (!this._destroyed) this.loadQueuedNodes();
@@ -1103,82 +1090,16 @@ export class CopcStreamingLoader {
   }
 
   /**
-   * Extracts point data from a view into the buffers.
-   *
-   * @param view - Point data view from copc.js
-   * @param node - Node being loaded
-   * @param startIndex - Starting index in buffers
+   * The buffers decoded points are copied into.
    */
-  private async _extractPointData(
-    view: Awaited<ReturnType<typeof Copc.loadPointDataView>>,
-    node: CachedNode,
-    startIndex: number
-  ): Promise<void> {
-    const xGetter = view.getter('X');
-    const yGetter = view.getter('Y');
-    const zGetter = view.getter('Z');
-    const intensityGetter = view.getter('Intensity');
-    const classGetter = view.getter('Classification');
-    const redGetter = this._hasColor ? view.getter('Red') : null;
-    const greenGetter = this._hasColor ? view.getter('Green') : null;
-    const blueGetter = this._hasColor ? view.getter('Blue') : null;
-
-    // Build getters for extra dimensions
-    const extraGetters: Map<string, (i: number) => number> = new Map();
-    for (const dimName of this._availableDimensions) {
-      try {
-        const getter = view.getter(dimName);
-        if (getter) {
-          extraGetters.set(dimName, getter);
-        }
-      } catch {
-        // Dimension not available in this node
-      }
-    }
-
-    for (let i = 0; i < node.pointCount; i++) {
-      const pointIndex = startIndex + i;
-
-      const x = xGetter(i);
-      const y = yGetter(i);
-      const z = zGetter(i);
-
-      // Transform coordinates to WGS84 if needed
-      if (this._needsTransform && this._transformer) {
-        const [rawLng, rawLat] = this._transformer([x, y]);
-        // Clamp to valid WGS84 range (silently - no logging for individual points to avoid console spam)
-        const [lng, lat] = clampLatLng(rawLng, rawLat, '');
-        this._positions![pointIndex * 3] = lng - this._coordinateOrigin[0];
-        this._positions![pointIndex * 3 + 1] = lat - this._coordinateOrigin[1];
-        this._positions![pointIndex * 3 + 2] = z * this._verticalUnitFactor;
-      } else {
-        this._positions![pointIndex * 3] = x - this._coordinateOrigin[0];
-        this._positions![pointIndex * 3 + 1] = y - this._coordinateOrigin[1];
-        this._positions![pointIndex * 3 + 2] = z;
-      }
-
-      // Intensity (normalize to 0-1)
-      this._intensities![pointIndex] = intensityGetter(i) / 65535;
-
-      // Classification
-      this._classifications![pointIndex] = classGetter(i);
-
-      // Color (if available)
-      if (this._colors && redGetter && greenGetter && blueGetter) {
-        this._colors[pointIndex * 4] = toUint8Color(redGetter(i));
-        this._colors[pointIndex * 4 + 1] = toUint8Color(greenGetter(i));
-        this._colors[pointIndex * 4 + 2] = toUint8Color(blueGetter(i));
-        this._colors[pointIndex * 4 + 3] = 255;
-      }
-
-      // Extra attributes
-      for (const [dimName, getter] of extraGetters) {
-        const arr = this._extraAttributes[dimName];
-        if (arr) {
-          arr[pointIndex] = getter(i);
-        }
-      }
-    }
+  private _pointBuffers(): PointBuffers {
+    return {
+      positions: this._positions!,
+      intensities: this._intensities!,
+      classifications: this._classifications!,
+      colors: this._colors,
+      extraAttributes: this._extraAttributes,
+    };
   }
 
   /**
@@ -1197,11 +1118,20 @@ export class CopcStreamingLoader {
   }
 
   /**
+   * Records that points from `start` on were written, for the next layer update.
+   */
+  private _markChanged(start: number): void {
+    this._changedFrom = Math.min(this._changedFrom, start);
+  }
+
+  /**
    * Performs the layer update callback.
    */
   private _performLayerUpdate(): void {
     if (this._onPointsLoaded) {
       const data = this.getLoadedPointCloudData();
+      data.changedFrom = Math.min(this._changedFrom, data.pointCount);
+      this._changedFrom = Infinity;
       this._onPointsLoaded(data);
     }
   }
@@ -1328,6 +1258,19 @@ export class CopcStreamingLoader {
    */
   getLoadedPointCount(): number {
     return this._totalLoadedPoints;
+  }
+
+  /**
+   * Changes the point budget. Loading resumes if it grew; points already loaded past a
+   * smaller budget stay until the next {@link evictLoadedNodesOutsideViewport}.
+   *
+   * @returns True if more points are loaded or loading than the new budget allows
+   */
+  setPointBudget(pointBudget: number): boolean {
+    this._options.pointBudget = pointBudget;
+    void this.loadQueuedNodes();
+    // Loading nodes reserve their points only once decoded, so count them separately.
+    return this._totalLoadedPoints + this._unreservedPoints > pointBudget;
   }
 
   /**
