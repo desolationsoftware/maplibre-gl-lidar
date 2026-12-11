@@ -1025,9 +1025,7 @@ export class CopcStreamingLoader {
         projection: this._needsTransform && this._transformer ? this._projection : null,
         verticalUnitFactor: this._verticalUnitFactor,
         includeColors: this._colors !== null,
-        source: { kind: 'chunk', bytes: compressed, header, eb },
-        expectedPointCount: node.pointCount,
-        pointCount: node.pointCount,
+        source: { kind: 'chunk', bytes: compressed, pointCount: node.pointCount, header, eb },
         // Until detected, ask for every extra dimension
         extraDimensions: this._dimensionsDetected ? Object.keys(this._extraAttributes) : null,
       }, this._options.useWorkers);

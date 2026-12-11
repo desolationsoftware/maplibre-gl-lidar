@@ -287,6 +287,9 @@ interface LidarControlOptions {
   // Tile mode (map-following tile pyramid)
   tileMode?: boolean; // Start with tile mode on (default: false)
   tileSource?: TilePointCloudSourceOptions; // Tile pyramid; tileSource.url enables tile mode
+
+  // Rendering
+  interleaved?: boolean; // Draw into MapLibre's WebGL context instead of a separate canvas (default: false)
 }
 ```
 
@@ -678,7 +681,7 @@ const lidarControl = new LidarControl({
 lidarControl.setTileMode(false);
 ```
 
-Tiles are probed before loading, and a tile that returns 404 is never requested again, so sparse coverage is fine. The server should support HTTP Range requests for COPC and LAS/LAZ tiles.
+Tiles are probed before loading, and a tile that returns a client error (any 4xx except 408 and 429) isn't requested again. Up to 4096 absent tiles are remembered. The server should support HTTP Range requests for COPC and LAS/LAZ tiles.
 
 ### React Hooks
 

@@ -1198,12 +1198,9 @@ export class PanelBuilder {
     const userClouds = this._state.pointClouds.filter((pc) => !pc.internal);
 
     if (tileClouds.length > 0) {
-      const points = tileClouds.reduce((total, pc) => total + pc.pointCount, 0);
       const summary = document.createElement('div');
       summary.className = 'lidar-pointcloud-item';
-      summary.textContent =
-        `Following map: ${tileClouds.length} tile${tileClouds.length === 1 ? '' : 's'}` +
-        ` (${points.toLocaleString()} pts)`;
+      summary.textContent = `Following map: ${tileClouds.length} tile${tileClouds.length === 1 ? '' : 's'}`;
       this._pointCloudsList.appendChild(summary);
     }
 

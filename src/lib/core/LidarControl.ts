@@ -938,9 +938,10 @@ export class LidarControl implements IControl {
       }
 
       this._pointCloudManager?.removePointCloud(id);
+      const classificationState = this._classificationResetOnRemoval(id);
       const pointClouds = this._state.pointClouds.filter((pc) => pc.id !== id);
 
-      // Reset classification state when removing datasets
+      // Reset classification state when removing user datasets
       // (classifications will be re-extracted when new data is loaded)
       const stateUpdate: Partial<LidarState> = {
         pointClouds,
@@ -948,8 +949,7 @@ export class LidarControl implements IControl {
           this._state.activePointCloudId === id
             ? pointClouds[0]?.id || null
             : this._state.activePointCloudId,
-        availableClassifications: new Set(),
-        hiddenClassifications: new Set(),
+        ...classificationState,
       };
 
       this.setState(stateUpdate);
@@ -1812,6 +1812,7 @@ export class LidarControl implements IControl {
           pointBudget,
           autoZoom: false,
           allowFullDownloadFallback: false,
+          loadingMode: 'dynamic',
           internal: true,
           maxConcurrentRequests: TILE_MAX_CONCURRENT_REQUESTS,
           signal,
@@ -1850,6 +1851,16 @@ export class LidarControl implements IControl {
    */
   private _isInternalDataset(id: string): boolean {
     return this._state.pointClouds.some((pc) => pc.id === id && pc.internal);
+  }
+
+  /**
+   * Classification state reset for removing a dataset. Internal datasets keep the current state.
+   * Call before the dataset leaves `pointClouds`.
+   */
+  private _classificationResetOnRemoval(id: string): Partial<LidarState> {
+    return this._isInternalDataset(id)
+      ? {}
+      : { availableClassifications: new Set(), hiddenClassifications: new Set() };
   }
 
   /**
@@ -2014,12 +2025,13 @@ export class LidarControl implements IControl {
 
       // Remove point cloud from manager
       this._pointCloudManager?.removePointCloud(id);
+      const classificationState = this._classificationResetOnRemoval(id);
 
       // Remove from state
       const pointClouds = this._state.pointClouds.filter((pc) => pc.id !== id);
       const hasActiveStreaming = this._streamingLoaders.size > 0 || this._eptStreamingLoaders.size > 0;
 
-      // Reset classification state when removing datasets
+      // Reset classification state when removing user datasets
       this.setState({
         pointClouds,
         activePointCloudId:
@@ -2028,8 +2040,7 @@ export class LidarControl implements IControl {
             : this._state.activePointCloudId,
         streamingActive: hasActiveStreaming,
         streamingProgress: hasActiveStreaming ? this._state.streamingProgress : undefined,
-        availableClassifications: new Set(),
-        hiddenClassifications: new Set(),
+        ...classificationState,
       });
 
       this._emit('streamingstop');

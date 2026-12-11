@@ -46,16 +46,6 @@ export function normalizeLng(lng: number): number {
 }
 
 /**
- * Converts a LAS color channel to 8 bits, leaving values that are already 8-bit as they are.
- *
- * @param value - Color channel value, 8 or 16 bit
- * @returns The 8-bit value
- */
-export function toUint8Color(value: number): number {
-  return value > 255 ? value >> 8 : value;
-}
-
-/**
  * Formats a numeric value with appropriate decimal places based on step size.
  *
  * @param value - The value to format

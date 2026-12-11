@@ -2,7 +2,7 @@ import { Las, type View } from 'copc';
 import type { LazPerf } from 'laz-perf';
 import proj4 from 'proj4';
 import type { AttributeArray, ExtraPointAttributes } from './types';
-import { clampLatLng, toUint8Color } from '../utils/helpers';
+import { clampLatLng } from '../utils/helpers';
 import { getLazPerf } from './laz-perf';
 
 // Register common projected coordinate systems that might not have WKT in files
@@ -79,6 +79,21 @@ export function createAttributeArray(type: AttributeConfig['arrayType'], length:
 /** copc.js's Las.Header.parse requires at least the length of a LAS 1.4 header. */
 const MIN_LAS_HEADER_LENGTH = 375;
 
+/** Offsets of the LAS major and minor version bytes. */
+const LAS_MAJOR_VERSION_OFFSET = 24;
+const LAS_MINOR_VERSION_OFFSET = 25;
+
+/**
+ * Whether copc.js can parse a LAS file's header. It only supports LAS 1.2 and 1.4.
+ *
+ * @param bytes - The LAS file's bytes
+ */
+export function isCopcSupportedVersion(bytes: Uint8Array): boolean {
+  const major = bytes[LAS_MAJOR_VERSION_OFFSET];
+  const minor = bytes[LAS_MINOR_VERSION_OFFSET];
+  return major === 1 && (minor === 2 || minor === 4);
+}
+
 /**
  * A whole LAZ file, used for EPT nodes.
  */
@@ -94,6 +109,7 @@ export interface LazFileSource {
 export interface CopcChunkSource {
   kind: 'chunk';
   bytes: Uint8Array;
+  pointCount: number;
   header: Las.Header;
   eb: Las.ExtraBytes[];
 }
@@ -110,10 +126,6 @@ export interface DecodeRequest {
   projection: string | null;
   verticalUnitFactor: number;
   includeColors: boolean;
-  /** Points the data must hold. */
-  expectedPointCount: number;
-  /** Number of points to decode, from the start of the data. */
-  pointCount: number;
   /** Extra dimensions to decode where the data has them, or null for all of them. */
   extraDimensions: string[] | null;
 }
@@ -129,14 +141,24 @@ export interface PointBuffers {
   extraAttributes: ExtraPointAttributes;
 }
 
+/**
+ * Decoded points, read one dimension at a time.
+ */
+export interface PointView {
+  pointCount: number;
+  dimensions: Record<string, unknown>;
+  getter: (name: string) => (index: number) => number;
+}
+
 export interface DecodeMessage {
   id: number;
   request: DecodeRequest;
 }
 
+/** A failed decode hands its bytes back, so they can be decoded on the main thread. */
 export type DecodeReply =
   | { id: number; decoded: PointBuffers }
-  | { id: number; error: string };
+  | { id: number; error: string; bytes: Uint8Array };
 
 const transforms = new Map<string, (coord: [ number, number ]) => [ number, number ]>();
 
@@ -150,26 +172,26 @@ function getTransform(projection: string): (coord: [ number, number ]) => [ numb
   return transform;
 }
 
-async function createView(source: LazSource, expectedPointCount: number, lazPerf: LazPerf): Promise<View> {
+async function createView(source: LazSource, lazPerf: LazPerf): Promise<View> {
   switch (source.kind) {
     case 'file':
-      return createFileView(source, expectedPointCount, lazPerf);
+      return createFileView(source, lazPerf);
     case 'chunk':
-      return createChunkView(source, expectedPointCount, lazPerf);
+      return createChunkView(source, lazPerf);
   }
 }
 
-async function createChunkView(source: CopcChunkSource, expectedPointCount: number, lazPerf: LazPerf): Promise<View> {
+async function createChunkView(source: CopcChunkSource, lazPerf: LazPerf): Promise<View> {
   const { header, eb } = source;
   const pointData = await Las.PointData.decompressChunk(source.bytes, {
-    pointCount: expectedPointCount,
+    pointCount: source.pointCount,
     pointDataRecordFormat: header.pointDataRecordFormat,
     pointDataRecordLength: header.pointDataRecordLength,
   }, lazPerf);
   return Las.View.create(pointData, header, eb);
 }
 
-async function createFileView(source: LazFileSource, expectedPointCount: number, lazPerf: LazPerf): Promise<View> {
+async function createFileView(source: LazFileSource, lazPerf: LazPerf): Promise<View> {
   // Small LAS 1.2 files can be shorter than the header length copc.js requires
   let bytes = source.bytes;
   if (bytes.byteLength < MIN_LAS_HEADER_LENGTH) {
@@ -178,10 +200,6 @@ async function createFileView(source: LazFileSource, expectedPointCount: number,
     bytes = padded;
   }
   const header = Las.Header.parse(bytes);
-  // Only expectedPointCount points are reserved in the loader's buffers
-  if (header.pointCount !== expectedPointCount) {
-    throw new Error(`LAZ data has ${header.pointCount} points, expected ${expectedPointCount}`);
-  }
   const vlrs = await Las.Vlr.walk(async (begin, end) => bytes.subarray(begin, end), header);
   const ebVlr = Las.Vlr.find(vlrs, 'LASF_Spec', 4);
   const eb = ebVlr
@@ -196,8 +214,18 @@ async function createFileView(source: LazFileSource, expectedPointCount: number,
  * web worker, or on the main thread when workers are unavailable.
  */
 export async function decodeLazPoints(request: DecodeRequest): Promise<PointBuffers> {
-  const view = await createView(request.source, request.expectedPointCount, await getLazPerf());
-  const { pointCount, coordinateOrigin, verticalUnitFactor, projection } = request;
+  return viewToPointBuffers(await createView(request.source, await getLazPerf()), request);
+}
+
+/**
+ * Converts decoded points to the layout of a loader's buffers.
+ *
+ * @param view - The decoded points
+ * @param request - How to convert them
+ */
+export function viewToPointBuffers(view: PointView, request: DecodeRequest): PointBuffers {
+  const { coordinateOrigin, verticalUnitFactor, projection } = request;
+  const pointCount = view.pointCount;
 
   const extraNames = request.extraDimensions
     ?? Object.keys(view.dimensions).filter((name) => !CORE_DIMENSIONS.has(name));
@@ -226,6 +254,9 @@ export async function decodeLazPoints(request: DecodeRequest): Promise<PointBuff
   const redGetter = hasColor ? view.getter('Red') : null;
   const greenGetter = hasColor ? view.getter('Green') : null;
   const blueGetter = hasColor ? view.getter('Blue') : null;
+  // LAS colors should be 16-bit, but some files store 8-bit values
+  const colorShift = redGetter && greenGetter && blueGetter
+    && hasTwoByteColor(pointCount, redGetter, greenGetter, blueGetter) ? 8 : 0;
 
   for (let i = 0; i < pointCount; i++) {
     const x = xGetter(i);
@@ -253,9 +284,9 @@ export async function decodeLazPoints(request: DecodeRequest): Promise<PointBuff
 
     // Color (if available)
     if (colors && redGetter && greenGetter && blueGetter) {
-      colors[i * 4] = toUint8Color(redGetter(i));
-      colors[i * 4 + 1] = toUint8Color(greenGetter(i));
-      colors[i * 4 + 2] = toUint8Color(blueGetter(i));
+      colors[i * 4] = redGetter(i) >> colorShift;
+      colors[i * 4 + 1] = greenGetter(i) >> colorShift;
+      colors[i * 4 + 2] = blueGetter(i) >> colorShift;
       colors[i * 4 + 3] = 255;
     }
 
@@ -266,6 +297,23 @@ export async function decodeLazPoints(request: DecodeRequest): Promise<PointBuff
   }
 
   return { positions, intensities, classifications, colors, extraAttributes };
+}
+
+/**
+ * Whether any color channel uses more than 8 bits, i.e. the colors are 16-bit.
+ */
+function hasTwoByteColor(
+  pointCount: number,
+  red: (i: number) => number,
+  green: (i: number) => number,
+  blue: (i: number) => number,
+): boolean {
+  for (let i = 0; i < pointCount; i++) {
+    if (red(i) > 255 || green(i) > 255 || blue(i) > 255) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**

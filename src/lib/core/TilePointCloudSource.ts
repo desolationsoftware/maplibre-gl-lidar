@@ -93,8 +93,9 @@ const LOAD_BUFFER_FACTOR = 0.1;
  * One instance owns the whole tile lifecycle for the map. Calling {@link update} refreshes the tiles.
  *
  * Tile availability is discovered optimistically. There is no coverage index; each tile is
- * probed, and a client error (see {@link isAbsentStatus}) puts it in a negative cache that is
- * never retried for the life of the session. Other failures back off exponentially.
+ * probed, and a client error (see {@link isAbsentStatus}) puts it in a negative cache, so it
+ * isn't requested again until pruned from the bounded cache or the source is destroyed.
+ * Other failures back off exponentially.
  */
 export class TilePointCloudSource {
   private readonly _host: TilePointCloudHost;
@@ -113,7 +114,9 @@ export class TilePointCloudSource {
 
   constructor(host: TilePointCloudHost, options?: Partial<TilePointCloudSourceOptions>) {
     this._host = host;
-    this._options = { ...DEFAULTS, ...options };
+    // Drop undefined options so they don't override defaults
+    const defined = Object.fromEntries(Object.entries(options ?? {}).filter(([, value]) => value !== undefined));
+    this._options = { ...DEFAULTS, ...defined };
     if (!this._options.url) {
       throw new Error('TilePointCloudSource requires a url');
     }
@@ -347,7 +350,7 @@ export class TilePointCloudSource {
 }
 
 /**
- * Whether a probe status means the tile does not exist. Any 4xx counts besides 408 and 429
+ * Whether a probe status means the tile does not exist. Any 4xx counts besides 408 and 429,
  */
 function isAbsentStatus(status: number): boolean {
   return status >= 400 && status < 500 && status !== 408 && status !== 429;

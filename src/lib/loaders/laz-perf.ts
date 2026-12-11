@@ -7,7 +7,7 @@ let lazPerfInstance: Promise<LazPerf> | null = null;
 const lazPerfWasmUrl = 'https://unpkg.com/laz-perf@0.0.7/lib/web/laz-perf.wasm';
 
 /**
- * Returns the shared laz-perf instance used for COPC decompression.
+ * Returns the shared laz-perf instance used for decompression.
  *
  * The wasm file comes from the installed laz-perf package, so it always
  * matches the bundled JS glue and loads without a CDN request.

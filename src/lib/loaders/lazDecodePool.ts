@@ -1,9 +1,12 @@
 import LazDecodeWorker from './lazDecode.worker?worker&inline';
-import { decodeLazPoints, type DecodeReply, type DecodeRequest, PointBuffers } from './lazDecode';
+import { decodeLazPoints, type DecodeReply, type DecodeRequest, isCopcSupportedVersion, PointBuffers } from './lazDecode';
+import { decodeLazWithLoadersGL } from './lazDecodeLoadersGL';
 
 const MAX_WORKERS = 4;
 /** How long a worker with pending decodes may go without replying before it's replaced. */
 const STALL_TIMEOUT_MS = 30_000;
+/** Decodes in a row that may fail in a worker but succeed on the main thread before workers are disabled. */
+const MAX_WORKER_ONLY_FAILURES = 3;
 
 interface PendingDecode {
   resolve: (decoded: PointBuffers) => void;
@@ -16,8 +19,16 @@ interface PooledWorker {
   stallTimer: ReturnType<typeof setTimeout> | null;
 }
 
+/** A decode that failed in a worker, with the bytes the worker handed back. */
+class WorkerDecodeError extends Error {
+  constructor(message: string, readonly bytes: Uint8Array) {
+    super(message);
+  }
+}
+
 let workers: PooledWorker[] | null = null;
 let nextRequestId = 0;
+let workerOnlyFailures = 0;
 
 function startWorkers(): PooledWorker[] {
   // Ensure the browser supports web workers
@@ -49,15 +60,21 @@ function startWorker(): PooledWorker {
     if ('decoded' in reply) {
       pending?.resolve(reply.decoded);
     } else {
-      pending?.reject(new Error(reply.error));
+      pending?.reject(new WorkerDecodeError(reply.error, reply.bytes));
     }
     clearStallTimer(pooled);
     armStallTimer(pooled);
+    // A retired worker is terminated once its last decode settles
+    if (pooled.pending.size === 0 && !workers?.includes(pooled)) {
+      stopWorker(pooled, 'LAZ decode worker retired');
+    }
   };
   // Only fires when the worker itself can't run, e.g. its script failed to load
   pooled.worker.onerror = (event) => {
     event.preventDefault();
     console.warn('LAZ decode worker failed, decoding on the main thread:', event.message);
+    // Stop this worker too, in case it was already retired from the pool
+    stopWorker(pooled, 'LAZ decode worker stopped before replying');
     stopWorkers();
   };
   return pooled;
@@ -117,14 +134,30 @@ function stopWorkers(): void {
 }
 
 /**
+ * Stops sending decodes to the workers. Each finishes the decodes it holds, so failures still
+ * come back with their bytes, then is terminated.
+ */
+function retireWorkers(): void {
+  const retired = workers ?? [];
+  workers = [];
+  retired.filter((pooled) => pooled.pending.size === 0).forEach((pooled) => stopWorker(pooled, 'LAZ decode worker retired'));
+}
+
+/**
  * Decodes LAZ point data in a worker, or on the main thread when workers are disabled or unavailable.
+ * A decode that fails in a worker is retried on the main thread. LAS versions copc.js
+ * can't read are decoded on the main thread with loaders.gl.
  *
  * @param request - What to decode. Its bytes must fill their whole buffer, which is
  *   transferred to the worker, so the caller can't use it afterwards.
  * @param useWorkers - Whether to decode in a worker
- * @returns The decoded points
+ * @returns The decoded points. Rejects without a main thread retry if the worker
+ *   dies mid-decode, since the bytes are lost with it.
  */
 export async function decodeLaz(request: DecodeRequest, useWorkers: boolean): Promise<PointBuffers> {
+  if (request.source.kind === 'file' && !isCopcSupportedVersion(request.source.bytes)) {
+    return decodeLazWithLoadersGL(request);
+  }
   if (!useWorkers) {
     return decodeLazPoints(request);
   }
@@ -132,8 +165,33 @@ export async function decodeLaz(request: DecodeRequest, useWorkers: boolean): Pr
   if (workers.length === 0) {
     return decodeLazPoints(request);
   }
+  try {
+    const decoded = await decodeInWorker(request, workers);
+    workerOnlyFailures = 0;
+    return decoded;
+  } catch (workerError) {
+    // Only a failure the worker reported comes with the bytes to retry
+    if (!(workerError instanceof WorkerDecodeError)) {
+      throw workerError;
+    }
+    // Throws if the data itself is bad, since the main thread runs the same decode
+    const decoded = await decodeLazPoints({ ...request, source: { ...request.source, bytes: workerError.bytes } });
+    // Workers can fail where the main thread doesn't, e.g. when they can't load the wasm
+    workerOnlyFailures++;
+    if (workerOnlyFailures >= MAX_WORKER_ONLY_FAILURES && workers.length > 0) {
+      console.warn('LAZ decode workers keep failing, decoding on the main thread:', workerError.message);
+      retireWorkers();
+    }
+    return decoded;
+  }
+}
+
+/**
+ * Decodes in the pool's least busy worker.
+ */
+function decodeInWorker(request: DecodeRequest, pool: PooledWorker[]): Promise<PointBuffers> {
   // Find the PooledWorker with the least pending operations. Remember, target.worker is running lazDecode.worker.ts.
-  const target = workers.reduce((least, pooled) => (pooled.pending.size < least.pending.size ? pooled : least));
+  const target = pool.reduce((least, pooled) => (pooled.pending.size < least.pending.size ? pooled : least));
   const id = nextRequestId++;
   // Set an un-resolved Promise for this decode request in the PooledWorker's pending queue. It will be resolved when we receive a message from the worker
   // with the decoded data, see StartWorker()
@@ -144,7 +202,7 @@ export async function decodeLaz(request: DecodeRequest, useWorkers: boolean): Pr
     target.worker.postMessage({ id, request }, [ request.source.bytes.buffer as ArrayBuffer ]);
   } catch (error) {
     target.pending.delete(id);
-    throw error;
+    return Promise.reject(error);
   }
   armStallTimer(target);
 

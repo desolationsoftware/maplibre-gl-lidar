@@ -959,8 +959,10 @@ export class EptStreamingLoader {
     node.state = 'loading';
     this._activeRequests++;
     this._activeFetches++;
-    this._unreservedPoints += node.pointCount;
+    const hierarchyPointCount = node.pointCount;
+    this._unreservedPoints += hierarchyPointCount;
     let fetchSlotHeld = true;
+    let reserved = false;
     let reservedPoints = 0;
     const fetchController = new AbortController();
     this._nodeFetchControllers.set(node, fetchController);
@@ -979,12 +981,18 @@ export class EptStreamingLoader {
         ? await this._decodeLazNode(buffer, node)
         : null;
 
+      // A LAZ file can hold a different number of points than the hierarchy lists; trust the file
+      if (decoded) {
+        node.pointCount = decoded.classifications.length;
+      }
+
       // Reserve and write with no await between, so the reservation is never left unwritten
       const startIndex = this._totalLoadedPoints;
       this._ensureCapacity(startIndex + node.pointCount);
       node.bufferStartIndex = startIndex;
+      reserved = true;
       reservedPoints = node.pointCount;
-      this._unreservedPoints -= reservedPoints;
+      this._unreservedPoints -= hierarchyPointCount;
       this._totalLoadedPoints += reservedPoints;
 
       if (decoded) {
@@ -1050,8 +1058,8 @@ export class EptStreamingLoader {
       if (fetchSlotHeld) {
         this._releaseFetchSlot(node);
       }
-      if (reservedPoints === 0) {
-        this._unreservedPoints -= node.pointCount;
+      if (!reserved) {
+        this._unreservedPoints -= hierarchyPointCount;
       }
       this._activeRequests--;
       if (!this._destroyed) {
@@ -1135,8 +1143,6 @@ export class EptStreamingLoader {
       verticalUnitFactor: this._verticalUnitFactor,
       includeColors: this._colors !== null,
       source: { kind: 'file', bytes: new Uint8Array(buffer) },
-      expectedPointCount: node.pointCount,
-      pointCount: node.pointCount,
       // Until detected, ask for every extra dimension the EPT schema lists
       extraDimensions: this._dimensionsDetected
         ? Object.keys(this._extraAttributes)

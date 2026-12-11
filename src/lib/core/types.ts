@@ -395,6 +395,7 @@ export interface LidarControlOptions {
 
   /**
    * Whether the deck.gl overlay should be drawn in interleaved or overlaid mode
+   * @default false
    */
   interleaved?: boolean;
 }
