@@ -681,7 +681,7 @@ const lidarControl = new LidarControl({
 lidarControl.setTileMode(false);
 ```
 
-Tiles are probed before loading, and a tile that returns a client error (any 4xx except 408 and 429) isn't requested again. Up to 4096 absent tiles are remembered. The server should support HTTP Range requests for COPC and LAS/LAZ tiles.
+Tiles are probed before loading, and a tile that returns 403, 404, 410 or 416 isn't requested again. Other errors are retried with backoff. Up to 4096 absent tiles are remembered. The server should support HTTP Range requests for COPC and LAS/LAZ tiles.
 
 ### React Hooks
 
