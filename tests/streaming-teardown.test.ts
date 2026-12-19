@@ -191,6 +191,74 @@ describe('CopcStreamingLoader node load finishing after destroy()', () => {
   });
 });
 
+describe('CopcStreamingLoader node load failing to grow its buffers', () => {
+  it('releases the reservation so later loads keep the full budget', async () => {
+    const loader = new CopcStreamingLoader('https://example.com/a.copc.laz');
+    const internals = loader as unknown as LoaderInternals & { _positions: unknown; _unreservedPoints: number };
+    internals._copc = { header: {}, eb: [] };
+    internals._positions = new Float32Array(0);
+    vi.spyOn(Copc, 'loadCompressedPointDataBuffer').mockResolvedValue(new Uint8Array(16));
+    vi.mocked(decodeLaz).mockClear().mockResolvedValue(
+      { extraAttributes: {} } as unknown as Awaited<ReturnType<typeof decodeLaz>>
+    );
+    vi.spyOn(internals, '_ensureCapacity').mockImplementation(() => {
+      throw new RangeError('Array buffer allocation failed');
+    });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const node = { key: '0-0-0-0', state: 'pending', pointCount: 4, pointDataOffset: 0, pointDataLength: 16 };
+
+    await internals._loadNode(node);
+
+    expect(node.state).toBe('error');
+    expect(internals._unreservedPoints).toBe(0);
+    loader.destroy();
+  });
+});
+
+describe('CopcStreamingLoader requests', () => {
+  /** Stubs fetch with requests that only settle when aborted, recording their signals. */
+  function stubHangingFetch(): AbortSignal[] {
+    const signals: AbortSignal[] = [];
+    vi.stubGlobal('fetch', vi.fn((_url: string, init: RequestInit) => {
+      const signal = init.signal!;
+      signals.push(signal);
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason));
+      });
+    }));
+    return signals;
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('aborts initialization when its signal aborts', async () => {
+    const signals = stubHangingFetch();
+    const loader = new CopcStreamingLoader('https://example.com/a.copc.laz');
+    const controller = new AbortController();
+    const init = loader.initialize(controller.signal);
+    await vi.waitFor(() => expect(signals.length).toBeGreaterThan(0));
+
+    controller.abort();
+
+    await expect(init).rejects.toThrow();
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+  });
+
+  it('aborts in-flight requests on destroy()', async () => {
+    const signals = stubHangingFetch();
+    const loader = new CopcStreamingLoader('https://example.com/a.copc.laz');
+    const init = loader.initialize();
+    await vi.waitFor(() => expect(signals.length).toBeGreaterThan(0));
+
+    loader.destroy();
+
+    await expect(init).rejects.toThrow();
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+  });
+});
+
 describe('CopcStreamingLoader.loadRegion interrupted by destroy()', () => {
   it('rejects instead of reporting the region as loaded', async () => {
     const loader = new CopcStreamingLoader('https://example.com/a.copc.laz');

@@ -955,10 +955,10 @@ export class LidarControl implements IControl {
       this.setState(stateUpdate);
       this._emitWithData('unload', { pointCloud: { id } });
     } else {
-      // Unload all including streaming
-      // Emit unload events for each point cloud before clearing
-      const allIds = this._state.pointClouds.map((pc) => pc.id);
+      // Unload all including streaming. stopStreaming() emits unload for the streams it
+      // removes, so collect the rest after it runs.
       this.stopStreaming();
+      const allIds = this._state.pointClouds.map((pc) => pc.id);
       this._pointCloudManager?.clear();
       this.setState({
         pointClouds: [],
@@ -1020,7 +1020,7 @@ export class LidarControl implements IControl {
       // Initialize - reads header and root hierarchy
       this._reportLoadProgress(options?.internal, 10, 'Initializing COPC file...');
       const { bounds, totalPoints, hasRGB, spacing } =
-        await streamingLoader.initialize();
+        await streamingLoader.initialize(options?.signal);
       if (options?.signal?.aborted || !this._map) {
         streamingLoader.destroy();
         this._throwWhenLoadCancelled(options?.signal);
@@ -1842,8 +1842,10 @@ export class LidarControl implements IControl {
   }
 
   /** Notes that a load set the auto Z offset. */
-  private _setTileZOffsetApplied(tileZOffsetApplied: boolean | undefined): void {
-    this._tileZOffsetApplied = tileZOffsetApplied ?? false;
+  private _setTileZOffsetApplied(internal: boolean | undefined): void {
+    if(internal){
+      this._tileZOffsetApplied = true;
+    }
   }
 
   /**
@@ -3571,20 +3573,17 @@ export class LidarControl implements IControl {
    * @param line - Cross-section line
    */
   private _extractElevationProfile(line: CrossSectionLine): void {
-    // Get point cloud data from the manager
-    const pointCloudData = this._pointCloudManager?.getMergedPointCloudData();
-    if (!pointCloudData || pointCloudData.pointCount === 0) {
+    // Read each cloud in place rather than merging them, which would copy every loaded point
+    const clouds = (this._pointCloudManager?.getAllPointCloudData() ?? [])
+      .filter((data) => data.pointCount > 0 && data.positions != null)
+      .map((data) => ({ data, coordinateOrigin: data.coordinateOrigin }));
+    if (clouds.length === 0) {
       this._currentProfile = null;
       this._crossSectionPanel?.setProfile(null);
       return;
     }
 
-    // Extract profile
-    this._currentProfile = ElevationProfileExtractor.extract(
-      line,
-      pointCloudData,
-      pointCloudData.coordinateOrigin as [number, number, number]
-    );
+    this._currentProfile = ElevationProfileExtractor.extractFromClouds(line, clouds);
 
     this._crossSectionPanel?.setProfile(this._currentProfile);
   }

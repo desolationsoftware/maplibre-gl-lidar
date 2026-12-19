@@ -28,6 +28,20 @@ function createBufferGetter(buffer: ArrayBuffer): Getter {
 }
 
 /**
+ * Range-request getter for copc.js whose requests stop when `signal` aborts.
+ */
+function createHttpGetter(url: string, signal: AbortSignal): Getter {
+  return async (begin: number, end: number): Promise<Uint8Array> => {
+    if (begin < 0 || end < 0 || begin > end) throw new Error('Invalid range');
+    const response = await fetch(url, { headers: { Range: `bytes=${begin}-${end - 1}` }, signal });
+    if (!response.ok) {
+      throw new Error(`Failed to fetch ${url}: ${response.status} ${response.statusText}`);
+    }
+    return new Uint8Array(await response.arrayBuffer());
+  };
+}
+
+/**
  * Extracts the PROJCS section from a WKT string (handles COMPD_CS)
  */
 function extractProjcsFromWkt(wkt: string): string {
@@ -103,7 +117,9 @@ const DEFAULT_OPTIONS: Required<StreamingLoaderOptions> = {
  */
 export class CopcStreamingLoader {
   private _originalSource: StreamingSource;
-  private _source: string | Getter | null = null; // URL string or Getter for buffer
+  private _source: Getter | null = null;
+  /** Aborts in-flight requests on destroy(). */
+  private readonly _abort = new AbortController();
   private _copc: CopcType | null = null;
   private _options: Required<StreamingLoaderOptions>;
 
@@ -190,9 +206,10 @@ export class CopcStreamingLoader {
    * Initializes the COPC file - reads header and root hierarchy.
    * Must be called before any loading operations.
    *
+   * @param signal - Aborts the initial requests; the loader can't be used afterwards
    * @returns Initial info about the point cloud
    */
-  async initialize(): Promise<{
+  async initialize(signal?: AbortSignal): Promise<{
     bounds: PointCloudBounds;
     totalPoints: number;
     hasRGB: boolean;
@@ -200,8 +217,12 @@ export class CopcStreamingLoader {
   }> {
     // Setup source - URL string or Getter for local files
     if (typeof this._originalSource === 'string') {
-      // URL source
-      this._source = this._originalSource;
+      // URL source. Requests are aborted by destroy(), or by `signal` while initializing.
+      const url = this._originalSource;
+      this._source = createHttpGetter(url, this._abort.signal);
+      const abortLoader = () => this._abort.abort();
+      signal?.throwIfAborted();
+      signal?.addEventListener('abort', abortLoader);
       try {
         this._copc = await Copc.create(this._source);
       } catch (error) {
@@ -209,12 +230,14 @@ export class CopcStreamingLoader {
         if (error instanceof TypeError && error.message === 'Failed to fetch') {
           throw new Error(
             `Failed to fetch from URL. This is likely a CORS (Cross-Origin Resource Sharing) error. ` +
-            `The server at "${new URL(this._source).hostname}" doesn't allow requests from this origin. ` +
+            `The server at "${new URL(url, window.location.href).hostname}" doesn't allow requests from this origin. ` +
             `Solutions: (1) Download the file locally and load it as a file, ` +
             `(2) Use a CORS proxy, or (3) Host the file on a CORS-enabled server.`
           );
         }
         throw error;
+      } finally {
+        signal?.removeEventListener('abort', abortLoader);
       }
     } else if (this._originalSource instanceof File) {
       // File source - read into buffer first
@@ -1035,8 +1058,9 @@ export class CopcStreamingLoader {
       }
 
       // Reserve and write with no await between, so the reservation is never left unwritten
+      // Set startIndex only once capacity is secured, so a failed allocation still releases the reservation
+      this._ensureCapacity(this._totalLoadedPoints + node.pointCount);
       startIndex = this._totalLoadedPoints;
-      this._ensureCapacity(startIndex + node.pointCount);
       node.bufferStartIndex = startIndex;
       this._unreservedPoints -= node.pointCount;
       this._totalLoadedPoints += node.pointCount;
@@ -1425,6 +1449,7 @@ export class CopcStreamingLoader {
     // A fetch still in flight must not touch the buffers or update a layer
     // after teardown.
     this._destroyed = true;
+    this._abort.abort();
     this._onPointsLoaded = undefined;
 
     // Clear timeout

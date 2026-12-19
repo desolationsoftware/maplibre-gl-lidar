@@ -9,8 +9,9 @@ const lazPerfWasmUrl = 'https://unpkg.com/laz-perf@0.0.7/lib/web/laz-perf.wasm';
 /**
  * Returns the shared laz-perf instance used for decompression.
  *
- * The wasm file comes from the installed laz-perf package, so it always
- * matches the bundled JS glue and loads without a CDN request.
+ * The wasm file is fetched from unpkg at runtime, so the page needs network access to it
+ * (and a CSP allowing it). Its version must match the installed laz-perf package, which
+ * is pinned to the same version for that reason.
  */
 export function getLazPerf(): Promise<LazPerf> {
   if (lazPerfInstance) return lazPerfInstance;

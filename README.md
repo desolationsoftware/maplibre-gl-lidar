@@ -601,6 +601,10 @@ control.loadPointCloud(url, { loadingMode: "dynamic" }); // Force streaming
 
 **Note:** Non-COPC files (regular LAS/LAZ) always use full loading mode since they don't have the octree structure required for streaming.
 
+**Note:** Streaming COPC and EPT LAZ data is decompressed with laz-perf, whose wasm is fetched at runtime from `https://unpkg.com/laz-perf@0.0.7/`. Pages with a strict Content Security Policy need to allow that origin in `connect-src`, and offline use isn't supported.
+
+**Web workers:** With `streamingUseWorkers: true`, LAZ decoding runs in a pool of web workers, falling back to the main thread if they fail. The workers are bundled inline with Vite's `?worker&inline` import, so other bundlers need equivalent support, and a Content Security Policy must allow `worker-src blob:`.
+
 **Full detail for an area:** `loadRegion` loads every octree node intersecting a bounding box, at every depth, and pins it so viewport streaming never evicts it. The area is then held at the data's full density whatever the zoom, which suits annotation or measurement. It also works while streaming is paused (see `pauseStreaming`), since it only appends points; when streaming is running and the area does not fit in the point budget, nodes outside it are evicted first.
 
 ```typescript

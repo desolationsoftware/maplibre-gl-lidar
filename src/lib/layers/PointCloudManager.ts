@@ -609,6 +609,14 @@ export class PointCloudManager {
   }
 
   /**
+   * Gets the live data of every cloud drawn, including clouds managed as part of another,
+   * each with its own coordinate origin.
+   */
+  getAllPointCloudData(): PointCloudData[] {
+    return Array.from(this._pointClouds.values(), (pc) => pc.data);
+  }
+
+  /**
    * Recomputes every cloud's colours from its current data and rebuilds the
    * layers. Call after editing point attributes (e.g. classifications) in place.
    */

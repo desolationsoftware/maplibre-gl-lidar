@@ -21,7 +21,45 @@ export class ElevationProfileExtractor {
     pointCloudData: PointCloudData,
     coordinateOrigin: [number, number, number]
   ): ElevationProfile {
+    return this.extractFromClouds(line, [{ data: pointCloudData, coordinateOrigin }]);
+  }
+
+  /**
+   * Extracts one profile from several point clouds, each read in place with its own
+   * coordinate origin, so no merged copy of the points is allocated.
+   *
+   * @param line - The cross-section line definition
+   * @param clouds - Point clouds and the coordinate origin of each
+   * @returns Elevation profile with sorted points and statistics
+   */
+  static extractFromClouds(
+    line: CrossSectionLine,
+    clouds: Iterable<{ data: PointCloudData; coordinateOrigin: ArrayLike<number> }>
+  ): ElevationProfile {
     const points: ProfilePoint[] = [];
+    for (const { data, coordinateOrigin } of clouds) {
+      this.collectPoints(line, data, coordinateOrigin, points);
+    }
+
+    // Sort by distance along line
+    points.sort((a, b) => a.distance - b.distance);
+
+    return {
+      line,
+      points,
+      stats: this.calculateStats(points, this.haversineDistance(line.start, line.end)),
+    };
+  }
+
+  /**
+   * Appends the points of one cloud that fall within the line's buffer.
+   */
+  private static collectPoints(
+    line: CrossSectionLine,
+    pointCloudData: PointCloudData,
+    coordinateOrigin: ArrayLike<number>,
+    points: ProfilePoint[]
+  ): void {
     const { positions, intensities, classifications, pointCount } = pointCloudData;
 
     // Pre-compute line properties
@@ -64,18 +102,6 @@ export class ElevationProfileExtractor {
         points.push(point);
       }
     }
-
-    // Sort by distance along line
-    points.sort((a, b) => a.distance - b.distance);
-
-    // Calculate statistics
-    const stats = this.calculateStats(points, totalDistance);
-
-    return {
-      line,
-      points,
-      stats,
-    };
   }
 
   /**
