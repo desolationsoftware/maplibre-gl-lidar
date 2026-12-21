@@ -282,6 +282,14 @@ interface LidarControlOptions {
   streamingPointBudget?: number; // Max points for streaming (default: 5000000)
   streamingMaxConcurrentRequests?: number; // Concurrent node requests (default: 4)
   streamingViewportDebounceMs?: number; // Viewport change debounce (default: 150)
+  streamingUseWorkers?: boolean; // Decode LAZ in web workers (default: false)
+
+  // Tile mode (map-following tile pyramid)
+  tileMode?: boolean; // Start with tile mode on (default: false)
+  tileSource?: TilePointCloudSourceOptions; // Tile pyramid; tileSource.url enables tile mode
+
+  // Rendering
+  interleaved?: boolean; // Draw into MapLibre's WebGL context instead of a separate canvas (default: false)
 }
 ```
 
@@ -289,10 +297,11 @@ interface LidarControlOptions {
 
 ```typescript
 // Loading
-loadPointCloud(source: string | File | ArrayBuffer, options?: { loadingMode?: 'full' | 'dynamic' }): Promise<PointCloudInfo>
+loadPointCloud(source: string | File | ArrayBuffer, options?: PointCloudLoadOptions): Promise<PointCloudInfo>
 loadPointCloudStreaming(source: string | File | ArrayBuffer, options?: StreamingLoaderOptions): Promise<PointCloudInfo>
-stopStreaming(): void  // Stop dynamic loading and clean up
-unloadPointCloud(id?: string): void
+stopStreaming(): void  // Stop dynamic loading, including tile mode, and clean up
+unloadPointCloud(id?: string): void  // With no id, unloads everything and turns tile mode off
+setTileMode(enabled: boolean): void  // Load tiles from tileSource.url as the map moves
 getPointClouds(): PointCloudInfo[]
 flyToPointCloud(id?: string): void
 getShareUrl(): string
@@ -592,6 +601,10 @@ control.loadPointCloud(url, { loadingMode: "dynamic" }); // Force streaming
 
 **Note:** Non-COPC files (regular LAS/LAZ) always use full loading mode since they don't have the octree structure required for streaming.
 
+**Note:** Streaming COPC and EPT LAZ data is decompressed with laz-perf, whose wasm is fetched at runtime from `https://unpkg.com/laz-perf@0.0.7/`. Pages with a strict Content Security Policy need to allow that origin in `connect-src`, and offline use isn't supported.
+
+**Web workers:** With `streamingUseWorkers: true`, LAZ decoding runs in a pool of web workers, falling back to the main thread if they fail. The workers are bundled inline with Vite's `?worker&inline` import, so other bundlers need equivalent support, and a Content Security Policy must allow `worker-src blob:`.
+
 **Full detail for an area:** `loadRegion` loads every octree node intersecting a bounding box, at every depth, and pins it so viewport streaming never evicts it. The area is then held at the data's full density whatever the zoom, which suits annotation or measurement. It also works while streaming is paused (see `pauseStreaming`), since it only appends points; when streaming is running and the area does not fit in the point budget, nodes outside it are evicted first.
 
 ```typescript
@@ -652,6 +665,27 @@ lidarControl.loadPointCloudEptStreaming(
 - Red Rocks: `https://na-c.entwine.io/red-rocks/ept.json`
 
 **Note:** EPT datasets require CORS support from the server. The sample datasets from entwine.io are CORS-enabled.
+
+### Tile Mode
+
+For data published as a pyramid of point cloud tiles, tile mode loads the tiles covering the view, plus a small margin, as the map moves and unloads them as they leave it. Each tile loads the same way a single URL does: `ept.json` URLs stream as EPT, `.copc.` files stream as COPC, and other LAS/LAZ files are downloaded whole.
+
+```typescript
+const lidarControl = new LidarControl({
+  tileMode: true,
+  tileSource: {
+    url: "https://example.com/tiles/{z}/{x}/{y}.copc.laz", // XYZ scheme
+    tileZoom: 14, // Zoom the tiles are published at
+    minZoom: 15, // Map zoom below which all tiles unload
+    pointBudget: 80_000_000, // Shared equally across loaded tiles
+  },
+});
+
+// Toggle at runtime, or with the panel's "Follow map" checkbox
+lidarControl.setTileMode(false);
+```
+
+Tiles are probed before loading, and a tile that returns 403, 404, 410 or 416 isn't requested again. Other errors are retried with backoff. Up to 4096 absent tiles are remembered. The server should support HTTP Range requests for COPC and LAS/LAZ tiles.
 
 ### React Hooks
 

@@ -38,7 +38,9 @@ describe('classification styles', () => {
     } as unknown as DeckOverlay;
     const manager = new PointCloudManager(overlay, { colorScheme: 'classification' });
     manager.addPointCloud('a', cloud([64]));
-    const colorOf = () => [...layers.get('pointcloud-a-chunk0')!.props.data.attributes.getColor.value.subarray(0, 3)];
+    // Layer ids carry a generation once a cloud's layers are rebuilt from scratch
+    const layer = () => [...layers].find(([id]) => /^pointcloud-a-(g\d+-)?chunk0$/.test(id))![1];
+    const colorOf = () => [...layer().props.data.attributes.getColor.value.subarray(0, 3)];
     expect(colorOf()).toEqual([128, 128, 128]);
     manager.updateStyle({ classificationStyles: styles });
     expect(colorOf()).toEqual([10, 20, 30]);

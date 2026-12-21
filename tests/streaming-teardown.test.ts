@@ -5,15 +5,20 @@ import {
   EptStreamingLoader,
   LidarControl,
 } from '../src/index';
+import { decodeLaz } from '../src/lib/loaders/lazDecodePool';
+
+vi.mock('../src/lib/loaders/lazDecodePool', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/lib/loaders/lazDecodePool')>()),
+  decodeLaz: vi.fn(),
+}));
 
 type ControlInternals = { _map?: unknown };
 type LoaderInternals = {
   _performLayerUpdate: () => void;
   _loadNode: (node: Record<string, unknown>) => Promise<void>;
-  _extractPointData: () => Promise<void>;
+  _ensureCapacity: (needed: number) => void;
   _source: unknown;
   _copc: unknown;
-  _lazPerf: unknown;
 };
 
 const initResult = {
@@ -129,34 +134,128 @@ describe('streaming load abort while the control stays mounted', () => {
 });
 
 describe('CopcStreamingLoader node load finishing after destroy()', () => {
-  it('does not extract into released buffers or report an error', async () => {
+  /** A loader with one node load in flight, plus a deferred promise for each await in it. */
+  function loadInFlight() {
     const loader = new CopcStreamingLoader('https://example.com/a.copc.laz');
     const internals = loader as unknown as LoaderInternals;
     internals._source = 'https://example.com/a.copc.laz';
-    internals._copc = {};
-    internals._lazPerf = {};
-    let resolveView: (view: unknown) => void = () => {};
-    vi.spyOn(Copc, 'loadPointDataView').mockReturnValue(
+    internals._copc = { header: {}, eb: [] };
+    let resolveFetch: (bytes: Uint8Array) => void = () => {};
+    vi.spyOn(Copc, 'loadCompressedPointDataBuffer').mockReturnValue(
       new Promise((resolve) => {
-        resolveView = resolve;
-      }) as ReturnType<typeof Copc.loadPointDataView>
+        resolveFetch = resolve;
+      })
     );
-    const extract = vi.spyOn(internals, '_extractPointData');
+    let resolveDecode: (decoded: unknown) => void = () => {};
+    vi.mocked(decodeLaz).mockClear().mockReturnValue(
+      new Promise((resolve) => {
+        resolveDecode = resolve;
+      }) as ReturnType<typeof decodeLaz>
+    );
+    const write = vi.spyOn(internals, '_ensureCapacity');
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-
-    const pending = internals._loadNode({
+    const node = {
       key: '0-0-0-0',
       state: 'pending',
       pointCount: 4,
       pointDataOffset: 0,
       pointDataLength: 16,
-    });
+    };
+    const pending = internals._loadNode(node);
+    return { loader, node, pending, resolveFetch, resolveDecode, write, warn };
+  }
+
+  it('does not decode once destroyed during the fetch', async () => {
+    const { loader, node, pending, resolveFetch, write, warn } = loadInFlight();
     loader.destroy();
-    resolveView({ dimensions: {} });
+    resolveFetch(new Uint8Array(16));
     await pending;
 
-    expect(extract).not.toHaveBeenCalled();
+    expect(decodeLaz).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
     expect(warn).not.toHaveBeenCalled();
+    expect(node.state).not.toBe('loaded');
+  });
+
+  it('does not write into released buffers once destroyed during the decode', async () => {
+    const { loader, node, pending, resolveFetch, resolveDecode, write, warn } = loadInFlight();
+    resolveFetch(new Uint8Array(16));
+    await vi.waitFor(() => expect(decodeLaz).toHaveBeenCalled());
+    loader.destroy();
+    resolveDecode({ extraAttributes: {} });
+    await pending;
+
+    expect(write).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+    expect(node.state).not.toBe('loaded');
+  });
+});
+
+describe('CopcStreamingLoader node load failing to grow its buffers', () => {
+  it('releases the reservation so later loads keep the full budget', async () => {
+    const loader = new CopcStreamingLoader('https://example.com/a.copc.laz');
+    const internals = loader as unknown as LoaderInternals & { _positions: unknown; _unreservedPoints: number };
+    internals._copc = { header: {}, eb: [] };
+    internals._positions = new Float32Array(0);
+    vi.spyOn(Copc, 'loadCompressedPointDataBuffer').mockResolvedValue(new Uint8Array(16));
+    vi.mocked(decodeLaz).mockClear().mockResolvedValue(
+      { extraAttributes: {} } as unknown as Awaited<ReturnType<typeof decodeLaz>>
+    );
+    vi.spyOn(internals, '_ensureCapacity').mockImplementation(() => {
+      throw new RangeError('Array buffer allocation failed');
+    });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const node = { key: '0-0-0-0', state: 'pending', pointCount: 4, pointDataOffset: 0, pointDataLength: 16 };
+
+    await internals._loadNode(node);
+
+    expect(node.state).toBe('error');
+    expect(internals._unreservedPoints).toBe(0);
+    loader.destroy();
+  });
+});
+
+describe('CopcStreamingLoader requests', () => {
+  /** Stubs fetch with requests that only settle when aborted, recording their signals. */
+  function stubHangingFetch(): AbortSignal[] {
+    const signals: AbortSignal[] = [];
+    vi.stubGlobal('fetch', vi.fn((_url: string, init: RequestInit) => {
+      const signal = init.signal!;
+      signals.push(signal);
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason));
+      });
+    }));
+    return signals;
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('aborts initialization when its signal aborts', async () => {
+    const signals = stubHangingFetch();
+    const loader = new CopcStreamingLoader('https://example.com/a.copc.laz');
+    const controller = new AbortController();
+    const init = loader.initialize(controller.signal);
+    await vi.waitFor(() => expect(signals.length).toBeGreaterThan(0));
+
+    controller.abort();
+
+    await expect(init).rejects.toThrow();
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+  });
+
+  it('aborts in-flight requests on destroy()', async () => {
+    const signals = stubHangingFetch();
+    const loader = new CopcStreamingLoader('https://example.com/a.copc.laz');
+    const init = loader.initialize();
+    await vi.waitFor(() => expect(signals.length).toBeGreaterThan(0));
+
+    loader.destroy();
+
+    await expect(init).rejects.toThrow();
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
   });
 });
 
